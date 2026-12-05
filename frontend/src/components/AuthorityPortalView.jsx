@@ -4,9 +4,9 @@ import GeoCameraCapture from './GeoCameraCapture';
 import { createRoadSignDivIcon, MapSignboardLegend, STATUS_STYLES } from './RoadSignIcon';
 import { apiRequest, formatShortDate, formatSlaCountdown, RR_NAGAR_LAT, RR_NAGAR_LNG } from '../utils/geo';
 
-const DEPT_FILTERS = ['ALL', 'Roads', 'Sanitation', 'Electrical', 'Water Supply', 'Traffic'];
+const DEPT_FILTERS = ['ALL', 'Roads', 'Garbage & Solid Waste', 'Sanitation', 'Electrical', 'Water Supply', 'Traffic'];
 
-export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAuditDrawer }) {
+export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAuditDrawer, refreshTrigger = 0 }) {
   const [tickets, setTickets] = useState([]);
   const [leaderboard, setLeaderboard] = useState([]);
   const [chainValid, setChainValid] = useState(true);
@@ -16,8 +16,10 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
 
   const [closureTargetTicket, setClosureTargetTicket] = useState(null);
   const [closureProofs, setClosureProofs] = useState({});
+  const [purgeOnClosure, setPurgeOnClosure] = useState({});
   const [notes, setNotes] = useState({});
   const [noticeModalTicket, setNoticeModalTicket] = useState(null);
+  const [mediaBusyId, setMediaBusyId] = useState(null);
   const [, setTick] = useState(0);
 
   const mapRef = useRef(null);
@@ -49,7 +51,7 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
 
   useEffect(() => {
     refreshAll();
-  }, [refreshAll]);
+  }, [refreshAll, refreshTrigger]);
 
   const filteredTickets = tickets.filter((t) => {
     if (deptFilter !== 'ALL' && t.category !== deptFilter) return false;
@@ -185,6 +187,7 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
       fd.append('capture_mode', cap.captureMode);
       fd.append('capture_nonce', cap.captureNonce);
       fd.append('resolution_note', notes[ticket.id] || '');
+      fd.append('purge_media', purgeOnClosure[ticket.id] ? 'true' : 'false');
       fd.append('media', cap.file, cap.file.name);
 
       const res = await apiRequest(`/api/tickets/${ticket.id}/resolve`, { method: 'POST', body: fd });
@@ -200,9 +203,12 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
     }
   };
 
-  const finalizeSolved = async (ticketId) => {
+  const finalizeSolved = async (ticketId, purgeMedia = false) => {
     try {
-      const res = await apiRequest(`/api/tickets/${ticketId}/finalize`, { method: 'POST' });
+      const res = await apiRequest(`/api/tickets/${ticketId}/finalize`, {
+        method: 'POST',
+        body: JSON.stringify({ purge_media: purgeMedia }),
+      });
       await refreshAll();
       onToast(res.message, 'success');
     } catch (err) {
@@ -210,10 +216,24 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
     }
   };
 
+  const purgeSolvedMedia = async (ticketId) => {
+    setMediaBusyId(ticketId);
+    try {
+      const res = await apiRequest(`/api/tickets/${ticketId}/media`, { method: 'DELETE' });
+      await refreshAll();
+      onToast(res.message, 'success');
+    } catch (err) {
+      onToast(err.message, 'error');
+    } finally {
+      setMediaBusyId(null);
+    }
+  };
+
   const activeWorkQueue = filteredTickets.filter((t) =>
     ['ESCALATED', 'OPEN', 'UNDER_CONSTRUCTION'].includes(t.status)
   );
   const probationQueue = filteredTickets.filter((t) => t.status === 'PROVISIONAL_FIX');
+  const solvedQueue = filteredTickets.filter((t) => t.status === 'SOLVED');
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50">
@@ -403,9 +423,24 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
                     </div>
                   </div>
 
-                  {t.before_photo_url && (
-                    <img src={t.before_photo_url} alt="Hazard" className="w-32 h-24 object-cover rounded-xl border" />
-                  )}
+                  {!t.media_purged &&
+                    (t.media_type === 'video' &&
+                    t.media_url &&
+                    (t.media_url.endsWith('.mp4') || t.media_url.endsWith('.webm')) ? (
+                      <video
+                        src={t.media_url}
+                        poster={t.before_image_url || t.before_photo_url}
+                        controls
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="w-40 h-28 object-cover rounded-xl border border-emerald-300 bg-black"
+                      />
+                    ) : (
+                      (t.before_image_url || t.before_photo_url) && (
+                        <img src={t.before_image_url || t.before_photo_url} alt="Redacted Hazard" className="w-32 h-24 object-cover rounded-xl border border-emerald-300" />
+                      )
+                    ))}
 
                   <div className="text-left lg:text-right space-y-1 flex-shrink-0">
                     <div className="text-[10px] uppercase font-bold text-slate-400">Fixed-Anchor SLA</div>
@@ -491,14 +526,25 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
                       className="flex-1 min-w-[160px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
                     />
                   </div>
-                  <button
-                    type="button"
-                    disabled={!t.ppe_confirmed_by_crew || !cap}
-                    onClick={() => submitClosure(t)}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-extrabold"
-                  >
-                    ✅ Submit 4-Point Proof (72h Probation)
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px] font-bold text-slate-700 select-none">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(purgeOnClosure[t.id])}
+                        onChange={(e) => setPurgeOnClosure((p) => ({ ...p, [t.id]: e.target.checked }))}
+                        className="w-3.5 h-3.5 accent-rose-600 rounded cursor-pointer"
+                      />
+                      <span>Purge Media Now (Privacy Shield)</span>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!t.ppe_confirmed_by_crew || !cap}
+                      onClick={() => submitClosure(t)}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-extrabold"
+                    >
+                      ✅ Submit 4-Point Proof (72h Probation)
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -513,17 +559,81 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
             </div>
             <div className="divide-y divide-slate-100">
               {probationQueue.map((t) => (
-                <div key={t.id} className="px-6 py-3 flex items-center justify-between text-xs">
-                  <span>
-                    <strong className="font-mono-timer text-[#1E3A8A]">{t.ticket_code}</strong> • {t.sub_category} ({t.probation_hours_remaining}h left)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => finalizeSolved(t.id)}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold"
-                  >
-                    ✅ Graduate to SOLVED
-                  </button>
+                <div key={t.id} className="px-6 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>
+                      <strong className="font-mono-timer text-[#1E3A8A]">{t.ticket_code}</strong> • {t.sub_category} ({t.probation_hours_remaining}h left)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!t.media_purged && (t.before_image_url || t.before_photo_url || t.after_media_url) && (
+                      <button
+                        type="button"
+                        disabled={mediaBusyId === t.id}
+                        onClick={() => purgeSolvedMedia(t.id)}
+                        className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold"
+                      >
+                        🗑️ Delete Solved Media (Privacy Purge)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => finalizeSolved(t.id, false)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold"
+                    >
+                      ✅ Graduate to SOLVED
+                    </button>
+                    {!t.media_purged && (
+                      <button
+                        type="button"
+                        onClick={() => finalizeSolved(t.id, true)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 text-amber-300 font-bold"
+                      >
+                        ✅ SOLVED + Purge Media Now
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Solved Tickets — Post-Resolution Privacy Media Purge */}
+        {solvedQueue.length > 0 && (
+          <section className="bg-white rounded-2xl border border-emerald-200 shadow-sm overflow-hidden">
+            <div className="px-6 py-3.5 bg-emerald-50 border-b border-emerald-200 font-extrabold text-sm text-emerald-900">
+              ✅ Verified Solved Tickets &amp; Post-Resolution Media Purge ({solvedQueue.length})
+            </div>
+            <div className="divide-y divide-slate-100">
+              {solvedQueue.map((t) => (
+                <div key={t.id} className="px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <strong className="font-mono-timer text-[#1E3A8A]">{t.ticket_code}</strong>
+                      <span className="font-bold text-slate-800">{t.category} — {t.sub_category}</span>
+                      <span className="text-slate-500">Ward #{t.ward_number || '--'} {t.ward_name}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenAuditDrawer(t)}
+                      className="px-2.5 py-1.5 rounded-lg bg-blue-50 text-[#1E3A8A] font-bold"
+                    >
+                      🔗 Audit Trail
+                    </button>
+                    {!t.media_purged && (t.before_image_url || t.before_photo_url || t.after_media_url) && (
+                      <button
+                        type="button"
+                        disabled={mediaBusyId === t.id}
+                        onClick={() => purgeSolvedMedia(t.id)}
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-sm"
+                      >
+                        🗑️ Delete Solved Media (Privacy Purge)
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

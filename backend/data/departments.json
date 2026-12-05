@@ -17,6 +17,23 @@
         "Road Collapse"
       ]
     },
+    "gba_bswml": {
+      "id": "gba_bswml",
+      "canonical_category": "Garbage & Solid Waste",
+      "department": "GBA Solid Waste Management / BSWML",
+      "short_name": "GBA SWM / BSWML",
+      "helpline": "1533",
+      "whatsapp": "9480685700",
+      "portal": "https://nammabengaluru.org.in",
+      "categories": [
+        "Garbage & Solid Waste",
+        "Garbage",
+        "Garbage Dump",
+        "Solid Waste",
+        "Uncollected Waste",
+        "Illegal Dumping"
+      ]
+    },
     "gba_swm": {
       "id": "gba_swm",
       "canonical_category": "Sanitation",
@@ -27,9 +44,7 @@
       "portal": "https://nammabengaluru.org.in",
       "categories": [
         "Sanitation",
-        "Garbage",
-        "Garbage Dump",
-        "Solid Waste",
+        "Blocked Storm Drain",
         "Blocked Drains",
         "Open Manhole",
         "Stormwater Drain",
@@ -99,7 +114,11 @@
       "agency_id": "gba_roads"
     },
     {
-      "keywords": ["sanitation", "garbage", "waste", "trash", "swm", "drain", "swd", "manhole", "litter", "dump", "waterlog", "flood"],
+      "keywords": ["garbage", "solid waste", "waste", "trash", "dump", "litter", "bswml", "pourakarmika", "compost"],
+      "agency_id": "gba_bswml"
+    },
+    {
+      "keywords": ["sanitation", "swd", "drain", "manhole", "waterlog", "flood"],
       "agency_id": "gba_swm"
     },
     {

@@ -10,6 +10,7 @@ export default function App() {
   const [drawerTicket, setDrawerTicket] = useState(null);
   const [auditLogs, setAuditLogs] = useState([]);
   const [chainValid, setChainValid] = useState(true);
+  const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [toasts, setToasts] = useState([]);
 
   const addToast = useCallback((message, type = 'info') => {
@@ -60,6 +61,7 @@ export default function App() {
           onSignOut={handleSignOut}
           onToast={addToast}
           onOpenAuditDrawer={openAuditDrawer}
+          refreshTrigger={refreshTrigger}
         />
       ) : (
         <CitizenPortalView
@@ -67,14 +69,25 @@ export default function App() {
           onSignOut={handleSignOut}
           onToast={addToast}
           onOpenAuditDrawer={openAuditDrawer}
+          refreshTrigger={refreshTrigger}
         />
       )}
 
       <AuditDrawer
         ticket={drawerTicket}
+        user={user}
         globalAuditLogs={auditLogs}
         chainValid={chainValid}
         onClose={() => setDrawerTicket(null)}
+        onToast={addToast}
+        onMediaChanged={(updatedTicket) => {
+          if (updatedTicket) setDrawerTicket(updatedTicket);
+          setRefreshTrigger((k) => k + 1);
+        }}
+        onTicketDeleted={() => {
+          setDrawerTicket(null);
+          setRefreshTrigger((k) => k + 1);
+        }}
       />
 
       {/* Global Toast Host */}

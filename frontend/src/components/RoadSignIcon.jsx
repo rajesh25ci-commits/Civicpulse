@@ -52,6 +52,9 @@ function getCategoryPictogramSvg(category, strokeColor) {
     case 'Water Supply':
       // Burst pipe / water droplet pictogram
       return `<path d="M20 12c-3.5 5-6 8-6 11a6 6 0 0 0 12 0c0-3-2.5-6-6-11z" fill="${strokeColor}" />`;
+    case 'Garbage & Solid Waste':
+      // Trash-bin & waste-pile pictogram
+      return `<rect x="15" y="18" width="10" height="11" rx="1.5" fill="none" stroke="${strokeColor}" stroke-width="2"/><path d="M13.5 18h13M17.5 18v-2h5v2M18 21v5M22 21v5" stroke="${strokeColor}" stroke-width="1.8" stroke-linecap="round"/>`;
     case 'Sanitation':
       // Drain grate / manhole pictogram
       return `<circle cx="20" cy="21" r="6.5" fill="none" stroke="${strokeColor}" stroke-width="2.2"/><path d="M15.5 21h9M20 16.5v9" stroke="${strokeColor}" stroke-width="2"/>`;
@@ -107,18 +110,29 @@ export function MapSignboardLegend() {
         </button>
       </div>
       {!collapsed && (
-        <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-5 gap-2">
-          {Object.entries(STATUS_STYLES).map(([key, st]) => (
-            <div key={key} className="flex items-center gap-1.5 bg-slate-50 px-2 py-1.5 rounded-lg border border-slate-200">
-              <span
-                className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] text-white font-bold flex-shrink-0"
-                style={{ backgroundColor: st.badgeBg }}
-              >
-                {st.badge}
-              </span>
-              <span className="text-[11px] font-semibold text-slate-700 leading-tight">{st.label}</span>
-            </div>
-          ))}
+        <div className="mt-2.5 space-y-2">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {Object.entries(STATUS_STYLES).map(([key, st]) => (
+              <div key={key} className="flex items-center gap-1.5 bg-slate-50 px-2 py-1.5 rounded-lg border border-slate-200">
+                <span
+                  className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] text-white font-bold flex-shrink-0"
+                  style={{ backgroundColor: st.badgeBg }}
+                >
+                  {st.badge}
+                </span>
+                <span className="text-[11px] font-semibold text-slate-700 leading-tight">{st.label}</span>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200 text-[11px] font-semibold text-slate-700">
+            <span className="font-bold text-slate-500">Sign Pictograms:</span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">🕳️ Roads</span>
+            <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-900 font-bold">🗑️ Garbage &amp; Solid Waste</span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">🌊 Storm Drain / SWD</span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">⚡ Electrical</span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">💧 Water / Sewage</span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">🚦 Traffic</span>
+          </div>
         </div>
       )}
     </div>

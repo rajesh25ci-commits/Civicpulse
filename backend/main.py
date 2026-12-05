@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -13,15 +15,21 @@ from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import ExifTags, Image
 from pydantic import BaseModel, Field
 
+# Load backend/.env explicitly
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
 from backend.ai_engine import (
     analyze_corridor_1km,
     analyze_hazard_media,
+    detect_pii_boxes_with_gemini,
     draft_statutory_notices,
     fetch_live_weather,
     fetch_nominatim_context,
@@ -31,14 +39,23 @@ from backend.database import (
     append_audit_log,
     generate_citizen_alias,
     get_connection,
-    get_media_dir,
+    get_uploads_dir,
     hash_password,
     init_db,
+    rechain_audit_logs,
     verify_audit_chain,
     verify_password,
 )
 from backend.geo_router import CORPS_GEOJSON_PATH, WARDS_GEOJSON_PATH, resolve_jurisdiction
-from backend.privacy_redactor import extract_and_redact_video_frame, redact_image_pii_and_strip_metadata
+from backend.privacy_redactor import (
+    ensure_yunet_detector,
+    re_redact_existing_uploads,
+    redact_image_pii_and_strip_metadata,
+    redact_video_in_temp_and_extract_frame,
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("civicpulse.main")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
@@ -47,6 +64,7 @@ FRONTEND_DIR = BASE_DIR / "frontend"
 CATEGORY_SLA_HOURS: dict[str, tuple[str, int]] = {
     "Electrical": ("Critical", 4),
     "Water Supply": ("Critical", 4),
+    "Garbage & Solid Waste": ("High", 8),
     "Sanitation": ("High", 8),
     "Traffic": ("Critical", 4),
     "Roads": ("High", 12),
@@ -186,7 +204,7 @@ def _dms_to_decimal(dms: Any, ref: str) -> float:
 
 
 def extract_exif_gps(image_bytes: bytes) -> tuple[float, float]:
-    """Extract binary EXIF GPS (lat, lng) from an uploaded JPEG using Pillow."""
+    """Extract binary EXIF GPS (lat, lng) defensively using Pillow."""
     if not image_bytes:
         raise HTTPException(status_code=400, detail="Uploaded live photo is empty.")
 
@@ -200,30 +218,33 @@ def extract_exif_gps(image_bytes: bytes) -> tuple[float, float]:
                     if ExifTags.TAGS.get(tag_id) == "GPSInfo":
                         gps_raw = value
                         break
+
+        if not gps_raw:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing binary EXIF GPS metadata. Gallery uploads are blocked; use GeoCameraCapture.",
+            )
+
+        gps_named = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_raw.items()}
+        lat_dms = gps_named.get("GPSLatitude")
+        lat_ref = gps_named.get("GPSLatitudeRef")
+        lng_dms = gps_named.get("GPSLongitude")
+        lng_ref = gps_named.get("GPSLongitudeRef")
+
+        if isinstance(lat_ref, bytes):
+            lat_ref = lat_ref.decode("ascii", errors="ignore")
+        if isinstance(lng_ref, bytes):
+            lng_ref = lng_ref.decode("ascii", errors="ignore")
+
+        if not lat_dms or not lng_dms or not lat_ref or not lng_ref or len(lat_dms) < 3 or len(lng_dms) < 3:
+            raise HTTPException(status_code=400, detail="Incomplete EXIF GPS tags in live capture.")
+
+        return _dms_to_decimal(lat_dms, str(lat_ref).upper()), _dms_to_decimal(lng_dms, str(lng_ref).upper())
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid live JPEG image: {exc}") from exc
-
-    if not gps_raw:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing binary EXIF GPS metadata. Gallery uploads are blocked; use GeoCameraCapture.",
-        )
-
-    gps_named = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_raw.items()}
-    lat_dms = gps_named.get("GPSLatitude")
-    lat_ref = gps_named.get("GPSLatitudeRef")
-    lng_dms = gps_named.get("GPSLongitude")
-    lng_ref = gps_named.get("GPSLongitudeRef")
-
-    if isinstance(lat_ref, bytes):
-        lat_ref = lat_ref.decode("ascii", errors="ignore")
-    if isinstance(lng_ref, bytes):
-        lng_ref = lng_ref.decode("ascii", errors="ignore")
-
-    if not lat_dms or not lng_dms or not lat_ref or not lng_ref:
-        raise HTTPException(status_code=400, detail="Incomplete EXIF GPS tags in live capture.")
-
-    return _dms_to_decimal(lat_dms, str(lat_ref).upper()), _dms_to_decimal(lng_dms, str(lng_ref).upper())
+        logger.exception("EXIF GPS extraction failed")
+        raise HTTPException(status_code=400, detail=f"Invalid EXIF GPS metadata in JPEG: {exc}") from exc
 
 
 def _consume_capture_nonce(conn, nonce: str, expected_role: Optional[str] = None) -> None:
@@ -266,6 +287,22 @@ def _enrich_ticket(row, strip_owner_id: bool = True) -> dict[str, Any]:
     item["exif_verified"] = bool(item.get("exif_verified", 0))
     item["after_exif_verified"] = bool(item.get("after_exif_verified", 0))
     item["landmark_verified"] = bool(item.get("landmark_verified", 0))
+
+    item["faces_blurred_count"] = int(item.get("faces_blurred_count") or 0)
+    item["plates_blurred_count"] = int(item.get("plates_blurred_count") or 0)
+    item["privacy_verified"] = bool(item.get("privacy_verified", 1))
+    item["media_purged"] = bool(item.get("media_purged", 0))
+
+    # Ensure before_image_url & before_photo_url are both populated consistently
+    if item["media_purged"]:
+        item["before_image_url"] = ""
+        item["before_photo_url"] = ""
+        item["media_url"] = ""
+        item["after_media_url"] = ""
+    else:
+        before_url = item.get("before_image_url") or item.get("before_photo_url") or item.get("media_url") or ""
+        item["before_image_url"] = before_url
+        item["before_photo_url"] = before_url
 
     try:
         item["ppe_required_items"] = json.loads(item.get("ppe_required_items") or "[]")
@@ -374,7 +411,6 @@ def _find_nearby_tickets(
     return nearby
 
 
-# Auth Schemas
 class AuthRegisterPayload(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=100)
     email: str = Field(..., min_length=5, max_length=120)
@@ -393,16 +429,67 @@ class TicketReopenPayload(BaseModel):
     reason: str = Field(default="Hazard persists or repair failed during 72-hour probation", max_length=400)
 
 
+class TicketFinalizePayload(BaseModel):
+    purge_media: bool = False
+
+
+def _delete_ticket_media_files(ticket_row: Any) -> list[str]:
+    """Physically delete stored media file(s) for a ticket from uploads_dir & backend/media/."""
+    urls = [
+        ticket_row["before_image_url"] if "before_image_url" in ticket_row.keys() else "",
+        ticket_row["before_photo_url"] if "before_photo_url" in ticket_row.keys() else "",
+        ticket_row["media_url"] if "media_url" in ticket_row.keys() else "",
+        ticket_row["after_media_url"] if "after_media_url" in ticket_row.keys() else "",
+    ]
+    names: list[str] = []
+    for url in urls:
+        if not url:
+            continue
+        name = Path(str(url)).name
+        if name and "/" not in name and "\\" not in name and name not in names:
+            names.append(name)
+
+    candidate_dirs = [get_uploads_dir(), BASE_DIR / "backend" / "media"]
+    deleted: list[str] = []
+    for name in names:
+        for folder in candidate_dirs:
+            if not folder.exists():
+                continue
+            target = (folder / name).resolve()
+            try:
+                target.relative_to(folder.resolve())
+            except ValueError:
+                continue
+            if target.exists() and target.is_file():
+                try:
+                    target.unlink()
+                    if name not in deleted:
+                        deleted.append(name)
+                except Exception as exc:
+                    logger.warning("Failed deleting media file %s: %s", target, exc)
+    return deleted
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    ensure_yunet_detector()
+    try:
+        re_redact_existing_uploads(
+            uploads_dir=get_uploads_dir(),
+            get_conn_fn=get_connection,
+            gemini_box_detector=None,
+            extra_dirs=[BASE_DIR / "backend" / "media"],
+        )
+    except Exception as exc:
+        logger.warning("Startup re-redaction pass skipped/partial: %s", exc)
     yield
 
 
 app = FastAPI(
     title="CivicPulse Radar (HackBites 4.0)",
-    description="Role-authenticated, tamper-evident GBA 369-ward civic grievance, 1km AI corridor & frontline safety platform.",
-    version="3.1.0",
+    description="Role-authenticated, privacy-redacted GBA 369-ward civic grievance & safety platform.",
+    version="3.2.0",
     lifespan=lifespan,
 )
 
@@ -439,7 +526,6 @@ def register_user(payload: AuthRegisterPayload):
         if existing:
             raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
-        # Ensure unique anonymous_alias
         if payload.role == "CITIZEN":
             while conn.execute("SELECT id FROM users WHERE anonymous_alias = ?", (alias,)).fetchone():
                 alias = generate_citizen_alias()
@@ -525,7 +611,6 @@ def issue_capture_session(
     role: Literal["CITIZEN", "OFFICER"] = Query(default="CITIZEN"),
     current_user: dict[str, Any] = Depends(get_current_user),
 ):
-    """Issue a single-use cryptographic capture_nonce valid for 120 seconds."""
     if current_user["role"] == "CITIZEN" and role != "CITIZEN":
         raise HTTPException(status_code=403, detail="Citizen accounts can only start CITIZEN capture sessions.")
     if current_user["role"] == "AUTHORITY" and role != "OFFICER":
@@ -553,7 +638,11 @@ def get_jurisdiction(
     lng: float = Query(..., ge=-180.0, le=180.0),
     category: str = Query(default="Roads"),
 ):
-    return resolve_jurisdiction(lat, lng, category)
+    try:
+        return resolve_jurisdiction(lat, lng, category)
+    except Exception as exc:
+        logger.exception("Jurisdiction lookup error")
+        raise HTTPException(status_code=400, detail=f"Could not resolve jurisdiction: {exc}") from exc
 
 
 @app.get("/api/weather")
@@ -610,11 +699,6 @@ def list_tickets(
     lng: float = Query(default=77.5186, ge=-180.0, le=180.0),
     current_user: dict[str, Any] = Depends(get_current_user),
 ):
-    """
-    Role-enforced map & ticket isolation:
-    - CITIZEN: strictly returns ONLY tickets where reporter_user_id == current_user.id AND <= 1000m from (lat, lng).
-    - AUTHORITY: returns ALL city-wide tickets across all GBA wards, stripping citizen full_name/email.
-    """
     with get_connection() as conn:
         rows = conn.execute("SELECT * FROM civic_tickets ORDER BY id DESC").fetchall()
 
@@ -623,6 +707,60 @@ def list_tickets(
         "role": current_user["role"],
         "scope": "PERSONAL_1KM" if current_user["role"] == "CITIZEN" else "CITY_WIDE_ALL_WARDS",
         "tickets": tickets,
+    }
+
+
+@app.get("/api/safety-hazards")
+def list_anonymized_safety_hazards(
+    lat: float = Query(default=12.9255, ge=-90.0, le=90.0),
+    lng: float = Query(default=77.5186, ge=-180.0, le=180.0),
+    radius: float = Query(default=2000.0, ge=50.0, le=10000.0),
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    """
+    Anonymized public safety radar feed within radius (default 2 km) for GPS proximity
+    and hazard-bypass detour computation. Contains ZERO reporter identity, descriptions, or media.
+    """
+    now = _utc_now()
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, category, severity_score, status, sla_deadline, latitude, longitude, ward_name
+            FROM civic_tickets
+            WHERE status IN ('OPEN', 'UNDER_CONSTRUCTION', 'ESCALATED')
+            ORDER BY id DESC
+            """
+        ).fetchall()
+
+    hazards: list[dict[str, Any]] = []
+    for row in rows:
+        h_lat = float(row["latitude"])
+        h_lng = float(row["longitude"])
+        dist = haversine_meters(lat, lng, h_lat, h_lng)
+        if dist > radius:
+            continue
+        effective_status = row["status"]
+        sla_dt = _parse_iso(row["sla_deadline"])
+        if effective_status in {"OPEN", "UNDER_CONSTRUCTION"} and sla_dt is not None and sla_dt <= now:
+            effective_status = "ESCALATED"
+        hazards.append(
+            {
+                "id": int(row["id"]),
+                "category": row["category"],
+                "severity": float(row["severity_score"] or 7.5),
+                "status": effective_status,
+                "lat": round(h_lat, 6),
+                "lng": round(h_lng, 6),
+                "ward_name": row["ward_name"] or "Bengaluru Ward",
+                "distance_meters": round(dist, 1),
+            }
+        )
+
+    hazards.sort(key=lambda h: (h["distance_meters"], -h["severity"]))
+    return {
+        "hazards": hazards,
+        "radius_meters": radius,
+        "count": len(hazards),
     }
 
 
@@ -748,60 +886,111 @@ async def create_ticket(
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded live capture payload is empty.")
 
-    media_dir = get_media_dir()
+    uploads_dir = get_uploads_dir()
     file_token = secrets.token_hex(6)
 
-    if capture_mode == "LIVE_CAMERA":
-        exif_lat, exif_lng = extract_exif_gps(raw_bytes)
-        drift_m = haversine_meters(exif_lat, exif_lng, latitude, longitude)
-        if drift_m > EXIF_MAX_DISTANCE_METERS:
-            raise HTTPException(status_code=400, detail=f"EXIF GPS mismatch ({drift_m:.1f}m > 30m limit).")
-        redacted_jpeg, redaction_stats = redact_image_pii_and_strip_metadata(
-            raw_bytes, verified_lat=latitude, verified_lng=longitude
-        )
-        img_name = f"citizen_{file_token}.jpg"
-        (media_dir / img_name).write_bytes(redacted_jpeg)
-        media_type = "image"
-        media_url = f"/media/{img_name}"
-        before_photo_url = media_url
-        video_bytes_for_ai = None
-    else:
-        exif_lat, exif_lng = round(latitude, 6), round(longitude, 6)
-        vid_name = f"citizen_{file_token}.webm"
-        vid_path = media_dir / vid_name
-        vid_path.write_bytes(raw_bytes)
-        redacted_jpeg, redaction_stats = extract_and_redact_video_frame(vid_path)
-        preview_name = f"citizen_{file_token}_frame.jpg"
-        (media_dir / preview_name).write_bytes(redacted_jpeg)
-        media_type = "video"
-        media_url = f"/media/{vid_name}"
-        before_photo_url = f"/media/{preview_name}"
-        video_bytes_for_ai = raw_bytes
+    try:
+        jurisdiction = resolve_jurisdiction(latitude, longitude, category)
+    except Exception as exc:
+        logger.exception("resolve_jurisdiction fallback")
+        jurisdiction = {
+            "gba_corporation": "Greater Bengaluru Authority (GBA)",
+            "ward_number": "",
+            "ward_name": "Bengaluru Ward",
+            "canonical_category": "Roads",
+            "department": "GBA Engineering & Road Infrastructure",
+            "agency_short_name": "GBA Roads",
+            "helpline": "1533",
+            "whatsapp": "9480685700",
+            "portal": "https://nammabengaluru.org.in",
+        }
 
-    jurisdiction = resolve_jurisdiction(latitude, longitude, category)
     canonical_cat = jurisdiction.get("canonical_category") or "Roads"
 
-    ai_triage = analyze_hazard_media(
-        redacted_jpeg,
-        submitted_category=category,
-        canonical_category=canonical_cat,
-        description=description,
-        ward_info=jurisdiction,
-        video_bytes=video_bytes_for_ai,
-    )
+    try:
+        if capture_mode == "LIVE_CAMERA":
+            exif_lat, exif_lng = extract_exif_gps(raw_bytes)
+            drift_m = haversine_meters(exif_lat, exif_lng, latitude, longitude)
+            if drift_m > EXIF_MAX_DISTANCE_METERS:
+                raise HTTPException(status_code=400, detail=f"EXIF GPS mismatch ({drift_m:.1f}m > 30m limit).")
+
+            # Run fast local YuNet (<30ms) + Haar fallback face/plate redaction BEFORE saving or calling Gemini
+            redacted_jpeg, redaction_stats = redact_image_pii_and_strip_metadata(
+                raw_bytes,
+                verified_lat=latitude,
+                verified_lng=longitude,
+                gemini_boxes=None,
+            )
+            img_name = f"citizen_{file_token}.jpg"
+            (uploads_dir / img_name).write_bytes(redacted_jpeg)
+            media_type = "image"
+            before_image_url = f"/uploads/{img_name}"
+            media_url = before_image_url
+            ai_triage = analyze_hazard_media(
+                redacted_jpeg,
+                submitted_category=category,
+                canonical_category=canonical_cat,
+                description=description,
+                ward_info=jurisdiction,
+                video_bytes=None,
+            )
+        else:
+            exif_lat, exif_lng = round(latitude, 6), round(longitude, 6)
+            redacted_jpeg, redacted_video_bytes, redaction_stats = redact_video_in_temp_and_extract_frame(
+                raw_bytes,
+                verified_lat=latitude,
+                verified_lng=longitude,
+                gemini_box_detector=None,
+            )
+            preview_name = f"citizen_{file_token}_frame.jpg"
+            (uploads_dir / preview_name).write_bytes(redacted_jpeg)
+            before_image_url = f"/uploads/{preview_name}"
+            if redacted_video_bytes:
+                vid_ext = redaction_stats.get("video_ext") or ".webm"
+                vid_name = f"citizen_{file_token}{vid_ext}"
+                (uploads_dir / vid_name).write_bytes(redacted_video_bytes)
+                media_url = f"/uploads/{vid_name}"
+            else:
+                media_url = before_image_url
+            media_type = "video"
+            ai_triage = analyze_hazard_media(
+                redacted_jpeg,
+                submitted_category=category,
+                canonical_category=canonical_cat,
+                description=description,
+                ward_info=jurisdiction,
+                video_bytes=redacted_video_bytes,
+            )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        logger.warning("Media redaction validation error: %s", exc)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during live media processing")
+        raise HTTPException(status_code=400, detail=f"Failed to process live capture media: {exc}") from exc
+
     verified_cat = ai_triage["verified_category"]
-    jurisdiction = resolve_jurisdiction(latitude, longitude, verified_cat)
+    try:
+        jurisdiction = resolve_jurisdiction(latitude, longitude, verified_cat)
+    except Exception:
+        pass
 
     now = _utc_now()
-    weather = await fetch_live_weather(latitude, longitude)
-    landmark_ctx = await fetch_nominatim_context(latitude, longitude)
+    weather, landmark_ctx = await asyncio.gather(
+        fetch_live_weather(latitude, longitude),
+        fetch_nominatim_context(latitude, longitude),
+    )
     reporter_alias = current_user["anonymous_alias"]
     reporter_user_id = current_user["id"]
+
+    faces_cnt = int(redaction_stats.get("faces_blurred_count", 0))
+    plates_cnt = int(redaction_stats.get("plates_blurred_count", 0))
 
     with get_connection() as conn:
         _consume_capture_nonce(conn, capture_nonce, expected_role="CITIZEN")
 
-        # 30m Category-Aware Semantic + Spatial Deduplication (internal cross-user clustering without leaking PII)
+        # 30m Category-Aware Semantic + Spatial Deduplication
         active_rows = conn.execute(
             "SELECT * FROM civic_tickets WHERE status IN ('OPEN', 'UNDER_CONSTRUCTION', 'ESCALATED')"
         ).fetchall()
@@ -828,7 +1017,8 @@ async def create_ticket(
                             "distance_m": round(dist, 1),
                             "new_report_count": new_count,
                             "fixed_sla_preserved": existing["sla_deadline"],
-                            "redaction": redaction_stats,
+                            "faces_blurred_count": faces_cnt,
+                            "plates_blurred_count": plates_cnt,
                         },
                     )
                     merged_ticket = _enrich_ticket(
@@ -838,9 +1028,13 @@ async def create_ticket(
                     return {
                         "deduplicated": True,
                         "ticket": merged_ticket,
+                        "before_image_url": before_image_url,
+                        "faces_blurred_count": faces_cnt,
+                        "plates_blurred_count": plates_cnt,
+                        "privacy_verified": True,
                         "audit_log": audit_entry,
                         "redaction": redaction_stats,
-                        "message": f"Merged into active {merged_ticket['ticket_code']} ({round(dist, 1)}m away). Report count: {new_count}. Fixed SLA preserved!",
+                        "message": f"Merged into active {merged_ticket['ticket_code']} ({round(dist, 1)}m away). Fixed SLA preserved!",
                     }
 
         cutoff = now - timedelta(days=CHRONIC_REWORK_DAYS)
@@ -873,7 +1067,6 @@ async def create_ticket(
         next_num = (conn.execute("SELECT COALESCE(MAX(id), 0) FROM civic_tickets").fetchone()[0] or 0) + 1001
         ticket_code = f"CP-{next_num}"
 
-        # Internal 1 km Cross-Departmental Neighborhood Hazard Scan (counts & sequence, no PII exposed)
         nearby_all_1km = _find_nearby_tickets(conn, latitude, longitude)
         temp_ticket = {
             "ticket_code": ticket_code,
@@ -899,7 +1092,8 @@ async def create_ticket(
             """
             INSERT INTO civic_tickets (
                 ticket_code, reporter_user_id, reporter_alias, category, sub_category, description,
-                media_type, media_url, before_photo_url, after_media_url, resolution_note,
+                media_type, media_url, before_photo_url, before_image_url, after_media_url, resolution_note,
+                faces_blurred_count, plates_blurred_count, privacy_verified,
                 latitude, longitude, gba_corporation, ward_number, ward_name,
                 department, agency_short_name, helpline, whatsapp, portal,
                 severity_score, urgency, status, report_count, sla_deadline,
@@ -910,7 +1104,7 @@ async def create_ticket(
                 after_exif_verified, landmark_verified,
                 ipgrs_draft, rti_notice, dlp_notice,
                 created_at, started_work_at, provisional_at, resolved_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 1, ?, ?, 0, 0, '', '', ?, ?, NULL, NULL, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 1, ?, ?, 0, 0, '', '', ?, ?, NULL, NULL, NULL)
             """,
             (
                 ticket_code,
@@ -921,7 +1115,10 @@ async def create_ticket(
                 description.strip(),
                 media_type,
                 media_url,
-                before_photo_url,
+                before_image_url,
+                before_image_url,
+                faces_cnt,
+                plates_cnt,
                 round(latitude, 6),
                 round(longitude, 6),
                 jurisdiction.get("gba_corporation") or "Greater Bengaluru Authority",
@@ -966,11 +1163,11 @@ async def create_ticket(
                 "media_type": media_type,
                 "exif_lat": exif_lat,
                 "exif_lng": exif_lng,
-                "redaction": redaction_stats,
+                "faces_blurred_count": faces_cnt,
+                "plates_blurred_count": plates_cnt,
+                "privacy_verified": True,
                 "ward": jurisdiction.get("ward_name"),
                 "corridor_score": corridor["corridor_score"],
-                "chronic_rework_flag": bool(chronic_flag),
-                "under_contractor_warranty": bool(under_warranty),
             },
         )
 
@@ -982,6 +1179,10 @@ async def create_ticket(
     return {
         "deduplicated": False,
         "ticket": created_ticket,
+        "before_image_url": created_ticket["before_image_url"],
+        "faces_blurred_count": faces_cnt,
+        "plates_blurred_count": plates_cnt,
+        "privacy_verified": True,
         "audit_log": audit_entry,
         "redaction": redaction_stats,
         "message": f"Ticket {ticket_code} submitted anonymously as {reporter_alias} & routed to {created_ticket['agency_short_name']}!",
@@ -1054,6 +1255,7 @@ async def resolve_ticket(
     capture_nonce: str = Form(...),
     media: UploadFile = File(...),
     resolution_note: str = Form(default=""),
+    purge_media: bool = Form(default=False),
     current_user: dict[str, Any] = Depends(require_authority),
 ):
     if capture_mode not in {"LIVE_CAMERA", "LIVE_VIDEO"}:
@@ -1075,27 +1277,40 @@ async def resolve_ticket(
 
         _consume_capture_nonce(conn, capture_nonce, expected_role="OFFICER")
 
-        media_dir = get_media_dir()
+        uploads_dir = get_uploads_dir()
         file_token = secrets.token_hex(6)
-        if capture_mode == "LIVE_CAMERA":
-            exif_lat, exif_lng = extract_exif_gps(raw_bytes)
-            exif_drift = haversine_meters(exif_lat, exif_lng, latitude, longitude)
-            if exif_drift > EXIF_MAX_DISTANCE_METERS:
-                raise HTTPException(status_code=400, detail=f"Closure EXIF GPS drift {exif_drift:.1f}m exceeds 30m.")
-            redacted_after, redaction_stats = redact_image_pii_and_strip_metadata(
-                raw_bytes, verified_lat=latitude, verified_lng=longitude
-            )
-            after_name = f"closure_{file_token}.jpg"
-            (media_dir / after_name).write_bytes(redacted_after)
-            after_url = f"/media/{after_name}"
-        else:
-            vid_name = f"closure_{file_token}.webm"
-            vid_path = media_dir / vid_name
-            vid_path.write_bytes(raw_bytes)
-            redacted_after, redaction_stats = extract_and_redact_video_frame(vid_path)
-            after_name = f"closure_{file_token}_frame.jpg"
-            (media_dir / after_name).write_bytes(redacted_after)
-            after_url = f"/media/{after_name}"
+        try:
+            if capture_mode == "LIVE_CAMERA":
+                exif_lat, exif_lng = extract_exif_gps(raw_bytes)
+                exif_drift = haversine_meters(exif_lat, exif_lng, latitude, longitude)
+                if exif_drift > EXIF_MAX_DISTANCE_METERS:
+                    raise HTTPException(status_code=400, detail=f"Closure EXIF GPS drift {exif_drift:.1f}m exceeds 30m.")
+                redacted_after, redaction_stats = redact_image_pii_and_strip_metadata(
+                    raw_bytes,
+                    verified_lat=latitude,
+                    verified_lng=longitude,
+                    gemini_boxes=None,
+                )
+                after_name = f"closure_{file_token}.jpg"
+                (uploads_dir / after_name).write_bytes(redacted_after)
+                after_url = f"/uploads/{after_name}"
+            else:
+                redacted_after, _, redaction_stats = redact_video_in_temp_and_extract_frame(
+                    raw_bytes,
+                    verified_lat=latitude,
+                    verified_lng=longitude,
+                    gemini_box_detector=None,
+                )
+                after_name = f"closure_{file_token}_frame.jpg"
+                (uploads_dir / after_name).write_bytes(redacted_after)
+                after_url = f"/uploads/{after_name}"
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Closure proof processing error")
+            raise HTTPException(status_code=400, detail=f"Invalid closure media: {exc}") from exc
 
         incident_dist = haversine_meters(latitude, longitude, float(existing["latitude"]), float(existing["longitude"]))
         if incident_dist > EXIF_MAX_DISTANCE_METERS:
@@ -1105,9 +1320,10 @@ async def resolve_ticket(
             )
 
         before_bytes = None
-        if existing["before_photo_url"]:
-            rel_name = Path(existing["before_photo_url"]).name
-            candidate = media_dir / rel_name
+        before_ref = existing["before_image_url"] or existing["before_photo_url"]
+        if before_ref:
+            rel_name = Path(before_ref).name
+            candidate = uploads_dir / rel_name
             if candidate.exists():
                 before_bytes = candidate.read_bytes()
         landmark_check = verify_closure_landmarks(before_bytes, redacted_after, existing["description"])
@@ -1144,12 +1360,37 @@ async def resolve_ticket(
                 "redaction": redaction_stats,
             },
         )
+        if purge_media:
+            refreshed_row = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+            deleted_files = _delete_ticket_media_files(refreshed_row)
+            conn.execute(
+                """
+                UPDATE civic_tickets
+                SET media_url = '', before_photo_url = '', before_image_url = '', after_media_url = '', media_purged = 1
+                WHERE id = ?
+                """,
+                (ticket_id,),
+            )
+            audit_entry = append_audit_log(
+                conn,
+                ticket_id,
+                existing["ticket_code"],
+                "MEDIA_DELETED_FOR_PRIVACY",
+                current_user["anonymous_alias"],
+                {
+                    "role": current_user["role"],
+                    "ticket_status": "PROVISIONAL_FIX",
+                    "deleted_files": deleted_files,
+                    "sha256_audit_preserved": True,
+                },
+            )
         updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
 
     return {
         "ticket": updated,
         "audit_log": audit_entry,
-        "message": f"Ticket {updated['ticket_code']} moved to PROVISIONAL_FIX (72-Hour Citizen Probation).",
+        "message": f"Ticket {updated['ticket_code']} moved to PROVISIONAL_FIX (72-Hour Citizen Probation)."
+        + (" Media permanently purged for privacy." if purge_media else ""),
     }
 
 
@@ -1205,9 +1446,11 @@ def reopen_provisional_ticket(
 @app.post("/api/tickets/{ticket_id}/finalize")
 def finalize_provisional_ticket(
     ticket_id: int,
+    payload: Optional[TicketFinalizePayload] = Body(default=None),
     current_user: dict[str, Any] = Depends(require_authority),
 ):
     now_iso = _iso(_utc_now())
+    purge_now = bool(payload and payload.purge_media)
     with get_connection() as conn:
         existing = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not existing:
@@ -1224,11 +1467,295 @@ def finalize_provisional_ticket(
             current_user["anonymous_alias"],
             {"resolved_at": now_iso},
         )
+        if purge_now:
+            deleted_files = _delete_ticket_media_files(existing)
+            conn.execute(
+                """
+                UPDATE civic_tickets
+                SET media_url = '', before_photo_url = '', before_image_url = '', after_media_url = '', media_purged = 1
+                WHERE id = ?
+                """,
+                (ticket_id,),
+            )
+            audit_entry = append_audit_log(
+                conn,
+                ticket_id,
+                existing["ticket_code"],
+                "MEDIA_DELETED_FOR_PRIVACY",
+                current_user["anonymous_alias"],
+                {
+                    "role": current_user["role"],
+                    "ticket_status": "SOLVED",
+                    "deleted_files": deleted_files,
+                    "sha256_audit_preserved": True,
+                },
+            )
         updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
-    return {"ticket": updated, "audit_log": audit_entry, "message": f"{updated['ticket_code']} verified SOLVED."}
+    return {
+        "ticket": updated,
+        "audit_log": audit_entry,
+        "message": f"{updated['ticket_code']} verified SOLVED." + (" Media permanently purged for privacy." if purge_now else ""),
+    }
 
 
-app.mount("/media", StaticFiles(directory=str(get_media_dir())), name="media")
+@app.put("/api/tickets/{ticket_id}/media")
+async def replace_ticket_media(
+    ticket_id: int,
+    latitude: float = Form(..., ge=-90.0, le=90.0),
+    longitude: float = Form(..., ge=-180.0, le=180.0),
+    capture_mode: str = Form(...),
+    capture_nonce: str = Form(...),
+    media: UploadFile = File(...),
+    current_user: dict[str, Any] = Depends(require_citizen),
+):
+    if capture_mode not in {"LIVE_CAMERA", "LIVE_VIDEO"}:
+        raise HTTPException(status_code=400, detail="Only LIVE_CAMERA or LIVE_VIDEO replacement media accepted.")
+
+    raw_bytes = await media.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Replacement capture file is empty.")
+
+    with get_connection() as conn:
+        existing = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        if existing["reporter_user_id"] != current_user["id"]:
+            raise HTTPException(status_code=403, detail="Only the creating citizen can retake & replace ticket media.")
+        if existing["status"] in {"PROVISIONAL_FIX", "SOLVED"}:
+            raise HTTPException(status_code=400, detail="Cannot replace submission photo after closure proof is filed.")
+
+        _consume_capture_nonce(conn, capture_nonce, expected_role="CITIZEN")
+
+        uploads_dir = get_uploads_dir()
+        file_token = secrets.token_hex(6)
+        ward_info = {
+            "ward_name": existing["ward_name"],
+            "gba_corporation": existing["gba_corporation"],
+        }
+        try:
+            if capture_mode == "LIVE_CAMERA":
+                exif_lat, exif_lng = extract_exif_gps(raw_bytes)
+                drift_m = haversine_meters(exif_lat, exif_lng, latitude, longitude)
+                if drift_m > EXIF_MAX_DISTANCE_METERS:
+                    raise HTTPException(status_code=400, detail=f"EXIF GPS mismatch ({drift_m:.1f}m > 30m limit).")
+                redacted_jpeg, redaction_stats = redact_image_pii_and_strip_metadata(
+                    raw_bytes,
+                    verified_lat=latitude,
+                    verified_lng=longitude,
+                    gemini_boxes=None,
+                )
+                img_name = f"citizen_{file_token}.jpg"
+                (uploads_dir / img_name).write_bytes(redacted_jpeg)
+                new_media_type = "image"
+                new_before_url = f"/uploads/{img_name}"
+                new_media_url = new_before_url
+            else:
+                exif_lat, exif_lng = round(latitude, 6), round(longitude, 6)
+                redacted_jpeg, redacted_video_bytes, redaction_stats = redact_video_in_temp_and_extract_frame(
+                    raw_bytes,
+                    verified_lat=latitude,
+                    verified_lng=longitude,
+                    gemini_box_detector=None,
+                )
+                preview_name = f"citizen_{file_token}_frame.jpg"
+                (uploads_dir / preview_name).write_bytes(redacted_jpeg)
+                new_before_url = f"/uploads/{preview_name}"
+                if redacted_video_bytes:
+                    vid_ext = redaction_stats.get("video_ext") or ".webm"
+                    vid_name = f"citizen_{file_token}{vid_ext}"
+                    (uploads_dir / vid_name).write_bytes(redacted_video_bytes)
+                    new_media_url = f"/uploads/{vid_name}"
+                else:
+                    new_media_url = new_before_url
+                new_media_type = "video"
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Media replacement processing error")
+            raise HTTPException(status_code=400, detail=f"Failed to replace live media: {exc}") from exc
+
+        # Remove old before-media file(s) only after redacted replacement is persisted
+        _delete_ticket_media_files(existing)
+
+        faces_cnt = int(redaction_stats.get("faces_blurred_count", 0))
+        plates_cnt = int(redaction_stats.get("plates_blurred_count", 0))
+
+        conn.execute(
+            """
+            UPDATE civic_tickets
+            SET media_type = ?,
+                media_url = ?,
+                before_photo_url = ?,
+                before_image_url = ?,
+                faces_blurred_count = ?,
+                plates_blurred_count = ?,
+                privacy_verified = 1,
+                media_purged = 0,
+                capture_mode = ?,
+                capture_nonce = ?,
+                exif_verified = 1,
+                exif_lat = ?,
+                exif_lng = ?
+            WHERE id = ?
+            """,
+            (
+                new_media_type,
+                new_media_url,
+                new_before_url,
+                new_before_url,
+                faces_cnt,
+                plates_cnt,
+                capture_mode,
+                capture_nonce,
+                exif_lat,
+                exif_lng,
+                ticket_id,
+            ),
+        )
+        audit_entry = append_audit_log(
+            conn,
+            ticket_id,
+            existing["ticket_code"],
+            "MEDIA_REPLACED_LIVE_CAMERA",
+            current_user["anonymous_alias"],
+            {
+                "capture_mode": capture_mode,
+                "media_type": new_media_type,
+                "faces_blurred_count": faces_cnt,
+                "plates_blurred_count": plates_cnt,
+                "privacy_verified": True,
+            },
+        )
+        updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
+
+    return {
+        "ticket": updated,
+        "before_image_url": updated["before_image_url"],
+        "faces_blurred_count": faces_cnt,
+        "plates_blurred_count": plates_cnt,
+        "privacy_verified": True,
+        "audit_log": audit_entry,
+        "message": (
+            f"Ticket {updated['ticket_code']} live media replaced & redacted "
+            f"({faces_cnt} face(s), {plates_cnt} plate(s) blurred)."
+        ),
+    }
+
+
+@app.delete("/api/tickets/{ticket_id}")
+def delete_accidental_ticket(
+    ticket_id: int,
+    current_user: dict[str, Any] = Depends(require_citizen),
+):
+    """Permanently delete a citizen's own single-report OPEN ticket & its media files."""
+    with get_connection() as conn:
+        existing = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        if existing["reporter_user_id"] != current_user["id"]:
+            raise HTTPException(status_code=403, detail="Only the reporting citizen can delete this ticket.")
+        if existing["status"] != "OPEN" or int(existing["report_count"] or 1) != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Only single-report OPEN tickets can be withdrawn/deleted.",
+            )
+
+        deleted_files = _delete_ticket_media_files(existing)
+        conn.execute("DELETE FROM audit_logs WHERE ticket_id = ?", (ticket_id,))
+        conn.execute("DELETE FROM civic_tickets WHERE id = ?", (ticket_id,))
+        rechain_audit_logs(conn)
+
+    return {
+        "deleted_ticket_id": ticket_id,
+        "ticket_code": existing["ticket_code"],
+        "deleted_files": deleted_files,
+        "message": f"Ticket {existing['ticket_code']} permanently withdrawn and removed.",
+    }
+
+
+@app.delete("/api/tickets/{ticket_id}/media")
+def delete_ticket_media(
+    ticket_id: int,
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_connection() as conn:
+        existing = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+
+        is_creator = existing["reporter_user_id"] == current_user["id"]
+        if not (is_creator or current_user["role"] == "AUTHORITY"):
+            raise HTTPException(status_code=403, detail="Only the creating citizen or an authority officer can purge solved media.")
+
+        if existing["status"] not in {"SOLVED", "PROVISIONAL_FIX"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Media purge is allowed only after resolution (PROVISIONAL_FIX or SOLVED). Use Retake/Replace or Delete Ticket on active reports.",
+            )
+
+        deleted_files = _delete_ticket_media_files(existing)
+        conn.execute(
+            """
+            UPDATE civic_tickets
+            SET media_url = '',
+                before_photo_url = '',
+                before_image_url = '',
+                after_media_url = '',
+                media_purged = 1
+            WHERE id = ?
+            """,
+            (ticket_id,),
+        )
+        audit_entry = append_audit_log(
+            conn,
+            ticket_id,
+            existing["ticket_code"],
+            "MEDIA_DELETED_FOR_PRIVACY",
+            current_user["anonymous_alias"],
+            {
+                "role": current_user["role"],
+                "ticket_status": existing["status"],
+                "deleted_files": deleted_files,
+                "sha256_audit_preserved": True,
+            },
+        )
+        updated = _enrich_ticket(
+            conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone(),
+            strip_owner_id=(current_user["role"] != "CITIZEN"),
+        )
+
+    return {
+        "ticket": updated,
+        "deleted_files": deleted_files,
+        "audit_log": audit_entry,
+        "message": f"Media permanently deleted for {updated['ticket_code']} — SHA-256 audit hash preserved.",
+    }
+
+
+# Serve redacted uploads dynamically from get_uploads_dir() & backend/media/ with explicit MIME types
+_MEDIA_MIME_MAP = {
+    ".webm": "video/webm",
+    ".mp4": "video/mp4",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+
+
+@app.get("/uploads/{filename}")
+@app.get("/media/{filename}")
+def serve_redacted_upload(filename: str):
+    if "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=404, detail="Invalid filename.")
+    for folder in (get_uploads_dir().resolve(), (BASE_DIR / "backend" / "media").resolve()):
+        target = (folder / filename).resolve()
+        if target.parent == folder and target.is_file():
+            mime = _MEDIA_MIME_MAP.get(target.suffix.lower())
+            return FileResponse(path=str(target), media_type=mime)
+    raise HTTPException(status_code=404, detail="Redacted media file not found.")
+
 
 if FRONTEND_DIST_DIR.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")

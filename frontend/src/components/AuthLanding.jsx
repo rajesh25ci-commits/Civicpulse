@@ -3,6 +3,7 @@ import { apiRequest, setAuthSession } from '../utils/geo';
 
 const DEPARTMENTS = [
   'GBA Engineering',
+  'GBA Solid Waste Management (BSWML)',
   'GBA Solid Waste & SWD',
   'BESCOM',
   'BWSSB',

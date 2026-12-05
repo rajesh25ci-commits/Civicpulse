@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
 from shapely.geometry import Point, shape
 from shapely.prepared import prep
+
+logger = logging.getLogger("civicpulse.geo_router")
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 WARDS_GEOJSON_PATH = DATA_DIR / "gba_wards.geojson"
@@ -32,7 +35,10 @@ def _load_wards_index() -> list[tuple[Any, dict[str, Any]]]:
         geom = feat.get("geometry")
         if not geom:
             continue
-        indexed.append((prep(shape(geom)), feat.get("properties") or {}))
+        try:
+            indexed.append((prep(shape(geom)), feat.get("properties") or {}))
+        except Exception as exc:
+            logger.warning("Skipping invalid ward geometry: %s", exc)
     return indexed
 
 
@@ -46,7 +52,10 @@ def _load_corporations_index() -> list[tuple[Any, dict[str, Any]]]:
         geom = feat.get("geometry")
         if not geom:
             continue
-        indexed.append((prep(shape(geom)), feat.get("properties") or {}))
+        try:
+            indexed.append((prep(shape(geom)), feat.get("properties") or {}))
+        except Exception as exc:
+            logger.warning("Skipping invalid corporation geometry: %s", exc)
     return indexed
 
 
@@ -72,14 +81,12 @@ def resolve_department(category: str, corporation_short: Optional[str] = None) -
 
     matched_agency: Optional[dict[str, Any]] = None
 
-    # 1. Exact category label match
     for agency in agencies.values():
         cats = [c.lower() for c in agency.get("categories", [])]
         if normalized in cats:
             matched_agency = agency
             break
 
-    # 2. Keyword substring match
     if matched_agency is None:
         for rule in config.get("keyword_rules", []):
             if any(kw in normalized for kw in rule.get("keywords", [])):
@@ -87,7 +94,6 @@ def resolve_department(category: str, corporation_short: Optional[str] = None) -
                 if matched_agency:
                     break
 
-    # 3. Fallback default
     if matched_agency is None:
         default_id = config.get("default_agency_id", "gba_roads")
         matched_agency = agencies.get(default_id, {})
@@ -110,14 +116,38 @@ def resolve_department(category: str, corporation_short: Optional[str] = None) -
 
 
 def resolve_jurisdiction(lat: float, lng: float, category: str = "Roads") -> dict[str, Any]:
-    """Perform point-in-polygon lookup on Bengaluru GBA 369 wards & 5 corporations + agency routing."""
-    point = Point(float(lng), float(lat))
+    """Perform defensive point-in-polygon lookup on Bengaluru GBA 369 wards & 5 corporations."""
+    try:
+        point = Point(float(lng), float(lat))
+    except Exception as exc:
+        logger.warning("Invalid coordinates for resolve_jurisdiction (%s, %s): %s", lat, lng, exc)
+        dept = resolve_department(category, None)
+        return {
+            "latitude": 12.9716,
+            "longitude": 77.5946,
+            "category": category,
+            "inside_gba": False,
+            "match_source": "fallback",
+            "gba_corporation": "Greater Bengaluru Authority (GBA)",
+            "corporation_short": None,
+            "corporation_kn": None,
+            "ward_number": None,
+            "ward_name": "Bengaluru Central",
+            "ward_name_kn": None,
+            "zone_name": None,
+            "assembly": None,
+            "ro_division": None,
+            **dept,
+        }
 
     ward_props: Optional[dict[str, Any]] = None
     for prepared_geom, props in _load_wards_index():
-        if prepared_geom.covers(point):
-            ward_props = props
-            break
+        try:
+            if prepared_geom.covers(point):
+                ward_props = props
+                break
+        except Exception as exc:
+            logger.warning("Polygon check error in gba_wards: %s", exc)
 
     if ward_props is not None:
         corp_short = (ward_props.get("Corporation") or "").strip() or None
@@ -144,12 +174,14 @@ def resolve_jurisdiction(lat: float, lng: float, category: str = "Roads") -> dic
             **dept,
         }
 
-    # Fallback: check 5 GBA corporation boundaries
     corp_props: Optional[dict[str, Any]] = None
     for prepared_geom, props in _load_corporations_index():
-        if prepared_geom.covers(point):
-            corp_props = props
-            break
+        try:
+            if prepared_geom.covers(point):
+                corp_props = props
+                break
+        except Exception as exc:
+            logger.warning("Polygon check error in gba_corporations: %s", exc)
 
     if corp_props is not None:
         gba_corporation = corp_props.get("namecol") or "Greater Bengaluru Authority (GBA)"
@@ -165,7 +197,7 @@ def resolve_jurisdiction(lat: float, lng: float, category: str = "Roads") -> dic
             "corporation_short": corp_short,
             "corporation_kn": None,
             "ward_number": None,
-            "ward_name": None,
+            "ward_name": "GBA Corporation Boundary",
             "ward_name_kn": None,
             "zone_name": None,
             "assembly": None,

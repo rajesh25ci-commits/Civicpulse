@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
+from dotenv import load_dotenv
 from PIL import Image
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+logger = logging.getLogger("civicpulse.ai_engine")
 
 try:
     from google import genai
@@ -16,6 +24,16 @@ except Exception:  # pragma: no cover
     genai_types = None
 
 GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-3.5-flash-lite"]
+_UNAVAILABLE_MODELS: set[str] = set()
+VALID_CANONICAL_CATEGORIES = {
+    "Roads",
+    "Garbage & Solid Waste",
+    "Sanitation",
+    "Electrical",
+    "Water Supply",
+    "Traffic",
+}
 
 
 def _get_gemini_client():
@@ -24,18 +42,88 @@ def _get_gemini_client():
         return None
     try:
         return genai.Client(api_key=api_key)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to initialize Gemini client: %s", exc)
         return None
 
 
+def _parse_json_safe(raw_text: Optional[str]) -> Optional[dict[str, Any]]:
+    if not raw_text:
+        return None
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I | re.S).strip()
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception as exc:
+        logger.warning("Gemini JSON parse fallback triggered: %s", exc)
+        return None
+
+
+def _coerce_score(value: Any, default: float) -> float:
+    try:
+        score = float(value)
+        return min(10.0, max(1.0, round(score, 1)))
+    except Exception:
+        return default
+
+
+def _sanitize_redaction_boxes(raw_boxes: Any) -> dict[str, list[list[float]]]:
+    """Validate normalized [ymin, xmin, ymax, xmax] (0-1000 scale) boxes from Gemini."""
+    clean: dict[str, list[list[float]]] = {"faces": [], "plates": []}
+    if not isinstance(raw_boxes, dict):
+        return clean
+
+    for key in ("faces", "plates"):
+        items = raw_boxes.get(key)
+        if not isinstance(items, list):
+            continue
+        for box in items:
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            try:
+                ymin, xmin, ymax, xmax = [float(v) for v in box]
+            except Exception:
+                continue
+            ymin = max(0.0, min(1000.0, ymin))
+            xmin = max(0.0, min(1000.0, xmin))
+            ymax = max(0.0, min(1000.0, ymax))
+            xmax = max(0.0, min(1000.0, xmax))
+            if ymax > ymin and xmax > xmin:
+                clean[key].append([ymin, xmin, ymax, xmax])
+    return clean
+
+
+def _generate_json_with_fallback(client, contents: Any) -> Optional[dict[str, Any]]:
+    for model_name in GEMINI_FALLBACK_MODELS:
+        if model_name in _UNAVAILABLE_MODELS:
+            continue
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=genai_types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            parsed = _parse_json_safe(getattr(resp, "text", None))
+            if parsed is not None:
+                parsed["_model_used"] = model_name
+                return parsed
+        except Exception as exc:
+            msg = str(exc)
+            if "404" in msg or "NOT_FOUND" in msg:
+                _UNAVAILABLE_MODELS.add(model_name)
+            logger.warning("Gemini model %s unavailable/failed: %s", model_name, exc)
+    return None
+
+
 async def fetch_live_weather(lat: float, lng: float) -> dict[str, Any]:
-    """Fetch live Open-Meteo rainfall/weather telemetry (no API key required)."""
     url = (
         f"https://api.open-meteo.com/v1/forecast?"
         f"latitude={lat}&longitude={lng}&current=temperature_2m,precipitation,rain,weather_code&timezone=Asia/Kolkata"
     )
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
+        async with httpx.AsyncClient(timeout=3.0) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 current = resp.json().get("current", {})
@@ -49,8 +137,8 @@ async def fetch_live_weather(lat: float, lng: float) -> dict[str, Any]:
                     "is_raining": is_raining,
                     "weather_code": wcode,
                 }
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Weather fetch fallback: %s", exc)
 
     return {
         "source": "fallback",
@@ -62,11 +150,10 @@ async def fetch_live_weather(lat: float, lng: float) -> dict[str, Any]:
 
 
 async def fetch_nominatim_context(lat: float, lng: float) -> dict[str, Any]:
-    """Reverse-geocode public landmark & road context via OpenStreetMap Nominatim."""
     url = f"https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lng}&zoom=17"
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(url, headers={"User-Agent": "CivicPulseRadar/2.0 (HackBites4)"})
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(url, headers={"User-Agent": "CivicPulseRadar/3.2 (HackBites4)"})
             if resp.status_code == 200:
                 data = resp.json()
                 addr = data.get("address", {})
@@ -75,8 +162,8 @@ async def fetch_nominatim_context(lat: float, lng: float) -> dict[str, Any]:
                     "road": addr.get("road") or addr.get("suburb") or "Local Arterial Road",
                     "neighbourhood": addr.get("neighbourhood") or addr.get("suburb") or "",
                 }
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Nominatim fetch fallback: %s", exc)
     return {"display_name": "", "road": "Bengaluru Urban Corridor", "neighbourhood": ""}
 
 
@@ -84,14 +171,12 @@ def _default_ppe_for_category(canonical_category: str, description: str) -> dict
     desc_l = (description or "").lower()
     if canonical_category == "Electrical" or "wire" in desc_l or "pole" in desc_l:
         return {
-            "has_live_hazard": True,
             "ppe_alert_en": (
                 "HIGH-VOLTAGE & WATERLOGGING ALERT: De-energize feeder line at nearest BESCOM RMU before approaching. "
                 "Standing water conducts stray current across 10m radius."
             ),
             "ppe_alert_kn": (
-                "ಹೈ-ವೋಲ್ಟೇಜ್ ಮತ್ತು ನೀರು ನಿಂತಿರುವ ಎಚ್ಚರಿಕೆ: ಹತ್ತಿರದ BESCOM RMU ನಲ್ಲಿ ವಿದ್ಯುತ್ ಸ್ಥಗಿತಗೊಳಿಸಿ ನಂತರವೇ ಹತ್ತಿರ ಹೋಗಿ. "
-                "ನಿಂತ ನೀರಿನಲ್ಲಿ ವಿದ್ಯುತ್ ಪ್ರವಾಹ ಹರಿಯುವ ಅಪಾಯವಿದೆ."
+                "ಹೈ-ವೋಲ್ಟೇಜ್ ಮತ್ತು ನೀರು ನಿಂತಿರುವ ಎಚ್ಚರಿಕೆ: ಹತ್ತಿರದ BESCOM RMU ನಲ್ಲಿ ವಿದ್ಯುತ್ ಸ್ಥಗಿತಗೊಳಿಸಿ ನಂತರವೇ ಹತ್ತಿರ ಹೋಗಿ."
             ),
             "ppe_required_items": [
                 "11kV Insulated Rubber Gloves",
@@ -100,16 +185,32 @@ def _default_ppe_for_category(canonical_category: str, description: str) -> dict
                 "20m Perimeter Barricade Tape",
             ],
         }
+    if canonical_category == "Garbage & Solid Waste" or any(
+        kw in desc_l for kw in ("garbage", "solid waste", "uncollected waste", "illegal dump", "trash")
+    ):
+        return {
+            "ppe_alert_en": (
+                "POURAKARMIKA BIOHAZARD & SHARPS ALERT: Equip heavy-duty puncture-resistant gloves, N95 mask, "
+                "and gumboots. Perform biohazard, medical-waste & broken-glass check before handling waste pile."
+            ),
+            "ppe_alert_kn": (
+                "ಪೌರಕಾರ್ಮಿಕರ ಜೈವಿಕ ತ್ಯಾಜ್ಯ ಮತ್ತು ಗಾಜಿನ ಎಚ್ಚರಿಕೆ: ಕಸ ತೆರವುಗೊಳಿಸುವ ಮೊದಲು ರಕ್ಷಣಾತ್ಮಕ ಕೈಗವಸು, N95 ಮಾಸ್ಕ್ ಮತ್ತು ಗಮ್‌ಬೂಟ್ ಧರಿಸಿ ಬಯೋಹಜಾರ್ಡ್ ಪರಿಶೀಲಿಸಿ."
+            ),
+            "ppe_required_items": [
+                "Puncture-Resistant Utility Gloves",
+                "N95 / Biohazard Respirator Mask",
+                "Protective Waterproof Gumboots",
+                "Biohazard & Sharps Inspection Kit",
+            ],
+        }
     if canonical_category == "Sanitation" or "manhole" in desc_l or "drain" in desc_l:
         return {
-            "has_live_hazard": True,
             "ppe_alert_en": (
                 "TOXIC GAS & FALL HAZARD: Mandatory H2S/Methane gas detector check before manhole entry. "
                 "Deploy tripod harness & reflective barricades."
             ),
             "ppe_alert_kn": (
-                "ವಿಷಕಾರಿ ಅನಿಲ ಮತ್ತು ಬೀಳುವ ಅಪಾಯ: ಮ್ಯಾನ್‌ಹೋಲ್ ಪ್ರವೇಶಿಸುವ ಮೊದಲು ಅನಿಲ ಪರೀಕ್ಷಕ ಕಡ್ಡಾಯ. "
-                "ಸುರಕ್ಷತಾ ಬೆಲ್ಟ್ ಮತ್ತು ಬ್ಯಾರಿಕೇಡ್ ಬಳಸಿ."
+                "ವಿಷಕಾರಿ ಅನಿಲ ಮತ್ತು ಬೀಳುವ ಅಪಾಯ: ಮ್ಯಾನ್‌ಹೋಲ್ ಪ್ರವೇಶಿಸುವ ಮೊದಲು ಅನಿಲ ಪರೀಕ್ಷಕ ಕಡ್ಡಾಯ."
             ),
             "ppe_required_items": [
                 "Multi-Gas H2S/CH4 Detector",
@@ -120,30 +221,25 @@ def _default_ppe_for_category(canonical_category: str, description: str) -> dict
         }
     if canonical_category == "Water Supply" or "pipe" in desc_l or "burst" in desc_l:
         return {
-            "has_live_hazard": True,
             "ppe_alert_en": (
-                "PRESSURIZED MAIN & SUBGRADE EROSION: Isolate BWSSB sluice valve upstream before excavation; "
-                "check adjacent BESCOM underground cables."
+                "PRESSURIZED MAIN & SUBGRADE EROSION: Isolate BWSSB sluice valve upstream before excavation."
             ),
             "ppe_alert_kn": (
-                "ಒತ್ತಡದ ನೀರಿನ ಪೈಪ್ ಮತ್ತು ರಸ್ತೆ ಕುಸಿತದ ಎಚ್ಚರಿಕೆ: ಅಗೆಯುವ ಮೊದಲು BWSSB ವಾಲ್ವ್ ಬಂದ್ ಮಾಡಿ "
-                "ಮತ್ತು ಭೂಗತ ವಿದ್ಯುತ್ ಕೇಬಲ್ ಪರಿಶೀಲಿಸಿ."
+                "ಒತ್ತಡದ ನೀರಿನ ಪೈಪ್ ಮತ್ತು ರಸ್ತೆ ಕುಸಿತದ ಎಚ್ಚರಿಕೆ: ಅಗೆಯುವ ಮೊದಲು BWSSB ವಾಲ್ವ್ ಬಂದ್ ಮಾಡಿ."
             ),
             "ppe_required_items": [
                 "Underground Cable Locator",
                 "Waterproof Gumboots",
                 "High-Visibility Vest",
-                "Trench Shoring Planks",
             ],
         }
     if canonical_category == "Traffic":
         return {
-            "has_live_hazard": True,
             "ppe_alert_en": (
                 "LIVE TRAFFIC JUNCTION HAZARD: Deploy illuminated traffic batons and reflective vest before inspecting signal box."
             ),
             "ppe_alert_kn": (
-                "ಸಂಚಾರ ಜಂಕ್ಷನ್ ಅಪಾಯ: ಸಿಗ್ನಲ್ ಪೆಟ್ಟಿಗೆ ಪರಿಶೀಲಿಸುವ ಮೊದಲು ಪ್ರತಿಫಲಿತ ಜಾಕೆಟ್ ಮತ್ತು ಬ್ಯಾರಿಕೇಡ್ ಬಳಸಿ."
+                "ಸಂಚಾರ ಜಂಕ್ಷನ್ ಅಪಾಯ: ಪ್ರತಿಫಲಿತ ಜಾಕೆಟ್ ಮತ್ತು ಬ್ಯಾರಿಕೇಡ್ ಬಳಸಿ."
             ),
             "ppe_required_items": [
                 "LED Reflective Vest",
@@ -152,7 +248,6 @@ def _default_ppe_for_category(canonical_category: str, description: str) -> dict
             ],
         }
     return {
-        "has_live_hazard": True,
         "ppe_alert_en": (
             "ACTIVE ROADWAY WORK ZONE: Set up 30m upstream reflective cones and wear Class-2 high-visibility gear."
         ),
@@ -167,6 +262,34 @@ def _default_ppe_for_category(canonical_category: str, description: str) -> dict
     }
 
 
+def detect_pii_boxes_with_gemini(image_bytes: bytes) -> dict[str, list[list[float]]]:
+    """
+    Dedicated fast Gemini Vision bounding-box detector for ALL human faces/heads
+    and vehicle license plates on a normalized 0-1000 [ymin, xmin, ymax, xmax] scale.
+    """
+    client = _get_gemini_client()
+    if client is None or genai_types is None or not image_bytes:
+        return {"faces": [], "plates": []}
+
+    prompt = (
+        "Detect ALL human faces/heads (including side profiles, tilted angles, low-light webcam faces, or background bystanders) "
+        "AND ALL vehicle license plates/number plates visible anywhere in this image. "
+        "Return bounding boxes normalized to a 0-1000 scale as [ymin, xmin, ymax, xmax]. "
+        'Respond strictly as JSON: {"faces": [[ymin, xmin, ymax, xmax]], "plates": [[ymin, xmin, ymax, xmax]]}. '
+        "If none are visible, return empty lists."
+    )
+    try:
+        parsed = _generate_json_with_fallback(
+            client,
+            [prompt, genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")],
+        )
+        if parsed:
+            return _sanitize_redaction_boxes(parsed)
+    except Exception as exc:
+        logger.warning("Gemini PII box detection failed: %s", exc)
+    return {"faces": [], "plates": []}
+
+
 def analyze_hazard_media(
     image_bytes: bytes,
     submitted_category: str,
@@ -176,9 +299,8 @@ def analyze_hazard_media(
     video_bytes: Optional[bytes] = None,
 ) -> dict[str, Any]:
     """
-    Use Gemini 2.5 Flash multimodal vision (with deterministic fallback) to:
-    - Confirm/refine hazard severity (1.0-10.0)
-    - Detect hidden frontline worker dangers and generate English + Kannada PPE SOP
+    Multimodal hazard triage + PPE SOP + normalized [ymin, xmin, ymax, xmax] redaction_boxes
+    for ALL human faces/heads and vehicle license plates in one pass.
     """
     fallback_ppe = _default_ppe_for_category(canonical_category, description)
     default_severity = 9.2 if canonical_category in {"Electrical", "Water Supply"} or "manhole" in submitted_category.lower() else 7.6
@@ -189,22 +311,26 @@ def analyze_hazard_media(
             "ai_provider": "deterministic_triage",
             "verified_category": canonical_category,
             "severity_score": default_severity,
+            "redaction_boxes": {"faces": [], "plates": []},
             **fallback_ppe,
         }
 
     prompt = (
-        "You are CivicPulse AI, Bengaluru's Greater Bengaluru Authority (GBA) emergency civic triage assistant. "
+        "You are CivicPulse AI, Bengaluru's Greater Bengaluru Authority (GBA) emergency civic triage & privacy assistant. "
         f"Ward: {ward_info.get('ward_name')} ({ward_info.get('gba_corporation')}). "
         f"Citizen submitted category: {submitted_category} (Department track: {canonical_category}). "
         f"Citizen description: {description}. "
-        "Inspect the attached live camera media for real hazards AND hidden dangers for field crews "
-        "(e.g., exposed live wires near standing water, unstable trench, toxic manhole gas, live traffic). "
-        "Respond strictly as JSON with keys: "
-        '{"verified_category": "Roads|Sanitation|Electrical|Water Supply|Traffic", '
-        '"severity_score": <number 1.0 to 10.0>, '
-        '"ppe_alert_en": "<concise actionable safety alert in English>", '
-        '"ppe_alert_kn": "<concise translation in Kannada>", '
-        '"ppe_required_items": ["item1", "item2", "item3"]}'
+        "Tasks: (1) Verify hazard track & severity (1.0-10.0) — map garbage dumps, uncollected waste, trash piles, and illegal dumping directly to 'Garbage & Solid Waste', "
+        "(2) Detect hidden dangers for field crews (English + Kannada PPE alert; for Garbage & Solid Waste include Pourakarmika/sanitation PPE guidance: gloves, mask, biohazard check), "
+        "(3) Detect ALL human faces/heads (frontal, side-angle, low-light, background) and ALL vehicle license plates in the image "
+        "and return normalized [ymin, xmin, ymax, xmax] bounding boxes on a 0-1000 scale under redaction_boxes. "
+        "Respond strictly as JSON: "
+        '{"verified_category": "Roads|Garbage & Solid Waste|Sanitation|Electrical|Water Supply|Traffic", '
+        '"severity_score": 8.0, '
+        '"ppe_alert_en": "...", '
+        '"ppe_alert_kn": "...", '
+        '"ppe_required_items": ["item1", "item2"], '
+        '"redaction_boxes": {"faces": [[ymin, xmin, ymax, xmax]], "plates": [[ymin, xmin, ymax, xmax]]}}'
     )
 
     try:
@@ -212,27 +338,33 @@ def analyze_hazard_media(
         if video_bytes:
             contents.append(genai_types.Part.from_bytes(data=video_bytes, mime_type="video/webm"))
 
-        resp = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=genai_types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        parsed = json.loads(resp.text)
-        return {
-            "ai_provider": GEMINI_MODEL,
-            "verified_category": parsed.get("verified_category") or canonical_category,
-            "severity_score": float(parsed.get("severity_score") or default_severity),
-            "ppe_alert_en": parsed.get("ppe_alert_en") or fallback_ppe["ppe_alert_en"],
-            "ppe_alert_kn": parsed.get("ppe_alert_kn") or fallback_ppe["ppe_alert_kn"],
-            "ppe_required_items": parsed.get("ppe_required_items") or fallback_ppe["ppe_required_items"],
-        }
-    except Exception:
-        return {
-            "ai_provider": "deterministic_triage",
-            "verified_category": canonical_category,
-            "severity_score": default_severity,
-            **fallback_ppe,
-        }
+        parsed = _generate_json_with_fallback(client, contents)
+        if parsed:
+            v_cat = parsed.get("verified_category")
+            if v_cat not in VALID_CANONICAL_CATEGORIES:
+                v_cat = canonical_category
+            items = parsed.get("ppe_required_items")
+            if not isinstance(items, list) or not items:
+                items = fallback_ppe["ppe_required_items"]
+            return {
+                "ai_provider": parsed.get("_model_used", GEMINI_MODEL),
+                "verified_category": v_cat,
+                "severity_score": _coerce_score(parsed.get("severity_score"), default_severity),
+                "ppe_alert_en": str(parsed.get("ppe_alert_en") or fallback_ppe["ppe_alert_en"]),
+                "ppe_alert_kn": str(parsed.get("ppe_alert_kn") or fallback_ppe["ppe_alert_kn"]),
+                "ppe_required_items": [str(x) for x in items[:6]],
+                "redaction_boxes": _sanitize_redaction_boxes(parsed.get("redaction_boxes")),
+            }
+    except Exception as exc:
+        logger.warning("Gemini hazard triage failed, using deterministic fallback: %s", exc)
+
+    return {
+        "ai_provider": "deterministic_triage",
+        "verified_category": canonical_category,
+        "severity_score": default_severity,
+        "redaction_boxes": {"faces": [], "plates": []},
+        **fallback_ppe,
+    }
 
 
 def analyze_corridor_1km(
@@ -241,22 +373,18 @@ def analyze_corridor_1km(
     landmark_ctx: dict[str, Any],
     weather: dict[str, Any],
 ) -> dict[str, Any]:
-    """
-    Compute 1 km Corridor Severity Score (1.0-10.0), cross-departmental root cause,
-    and Joint Multi-Agency Fix Sequence across all 5 departments.
-    """
     depts_seen = {center_ticket.get("category")}
     for nt in nearby_tickets:
         depts_seen.add(nt.get("category"))
 
-    base_score = float(center_ticket.get("severity_score") or 7.0)
+    base_score = _coerce_score(center_ticket.get("severity_score"), 7.0)
     corridor_score = min(10.0, round(base_score + 0.5 * len(nearby_tickets) + (0.6 if weather.get("is_raining") else 0.0), 1))
 
-    # Build intelligent cross-departmental root-cause & sequence
     has_water = any(t.get("category") == "Water Supply" for t in [center_ticket, *nearby_tickets])
     has_road = any(t.get("category") == "Roads" for t in [center_ticket, *nearby_tickets])
     has_elec = any(t.get("category") == "Electrical" for t in [center_ticket, *nearby_tickets])
     has_san = any(t.get("category") == "Sanitation" for t in [center_ticket, *nearby_tickets])
+    has_garbage = any(t.get("category") == "Garbage & Solid Waste" for t in [center_ticket, *nearby_tickets])
 
     sequence: list[str] = []
     if has_elec:
@@ -265,6 +393,10 @@ def analyze_corridor_1km(
         sequence.append(f"{len(sequence) + 1}. BWSSB (1916): Shut upstream sluice valve & seal burst water main before road patching.")
     if has_san:
         sequence.append(f"{len(sequence) + 1}. GBA SWM/SWD (1533): Clear blocked stormwater culvert & cover open manhole.")
+    if has_garbage:
+        sequence.append(
+            f"{len(sequence) + 1}. GBA Solid Waste Management / BSWML (1533): Dispatch Pourakarmika team with gloves/masks/biohazard check to clear waste dump."
+        )
     if has_road:
         sequence.append(f"{len(sequence) + 1}. GBA Engineering (1533): Restore sub-base & relay asphalt after utility repairs.")
     if not sequence:
@@ -305,21 +437,18 @@ def analyze_corridor_1km(
                 f"Nearby issues within 1km: {json.dumps(compact_nearby)}. "
                 f"Landmark context: {landmark_ctx.get('display_name')}. "
                 f"Weather: {json.dumps(weather)}. "
-                'Return strict JSON: {"corridor_score": <1.0-10.0>, "corridor_summary": "<2 sentences>", "fix_sequence": ["step 1", "step 2"]}'
+                'Return strict JSON: {"corridor_score": 8.0, "corridor_summary": "<2 sentences>", "fix_sequence": ["step 1", "step 2"]}'
             )
-            resp = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=genai_types.GenerateContentConfig(response_mime_type="application/json"),
-            )
-            parsed = json.loads(resp.text)
-            return {
-                "corridor_score": min(10.0, max(1.0, float(parsed.get("corridor_score") or corridor_score))),
-                "corridor_summary": parsed.get("corridor_summary") or summary,
-                "fix_sequence": parsed.get("fix_sequence") or sequence,
-            }
-        except Exception:
-            pass
+            parsed = _generate_json_with_fallback(client, prompt)
+            if parsed:
+                seq = parsed.get("fix_sequence")
+                return {
+                    "corridor_score": _coerce_score(parsed.get("corridor_score"), corridor_score),
+                    "corridor_summary": str(parsed.get("corridor_summary") or summary),
+                    "fix_sequence": [str(s) for s in seq] if isinstance(seq, list) and seq else sequence,
+                }
+        except Exception as exc:
+            logger.warning("Gemini 1km corridor fallback triggered: %s", exc)
 
     return {
         "corridor_score": corridor_score,
@@ -329,14 +458,10 @@ def analyze_corridor_1km(
 
 
 def verify_closure_landmarks(before_bytes: Optional[bytes], after_bytes: bytes, description: str) -> dict[str, Any]:
-    """
-    4-Point Closure Check: Compare Before & After images via Gemini Vision
-    (or structural sanity verification fallback when GEMINI_API_KEY is unset).
-    """
     try:
         with Image.open(BytesIO(after_bytes)) as im:
             w, h = im.size
-            if w < 100 or h < 100:
+            if w < 80 or h < 80:
                 return {"verified": False, "reason": "After-work image resolution too low for landmark check."}
     except Exception as exc:
         return {"verified": False, "reason": f"Unreadable after-work image: {exc}"}
@@ -347,26 +472,25 @@ def verify_closure_landmarks(before_bytes: Optional[bytes], after_bytes: bytes, 
             prompt = (
                 "Compare these Before and After Bengaluru civic repair photos. "
                 f"Original complaint: {description}. "
-                "Verify: (1) Both photos appear to show the same street/landmark context, "
-                "(2) The hazard appears genuinely repaired or cordoned safely (not an unrelated blank wall or fake fix). "
-                'Return strict JSON: {"verified": true|false, "confidence": <0-1>, "reason": "<short explanation>"}'
+                "Verify: (1) Both photos show compatible street/landmark context, "
+                "(2) The hazard appears genuinely repaired or cordoned safely. "
+                'Return strict JSON: {"verified": true, "confidence": 0.9, "reason": "<short explanation>"}'
             )
-            resp = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=[
+            parsed = _generate_json_with_fallback(
+                client,
+                [
                     prompt,
                     genai_types.Part.from_bytes(data=before_bytes, mime_type="image/jpeg"),
                     genai_types.Part.from_bytes(data=after_bytes, mime_type="image/jpeg"),
                 ],
-                config=genai_types.GenerateContentConfig(response_mime_type="application/json"),
             )
-            parsed = json.loads(resp.text)
-            return {
-                "verified": bool(parsed.get("verified", True)),
-                "reason": parsed.get("reason") or "Gemini Vision landmark comparison passed.",
-            }
-        except Exception:
-            pass
+            if parsed:
+                return {
+                    "verified": bool(parsed.get("verified", True)),
+                    "reason": str(parsed.get("reason") or "Gemini Vision landmark comparison passed."),
+                }
+        except Exception as exc:
+            logger.warning("Gemini landmark verification fallback triggered: %s", exc)
 
     return {
         "verified": True,
@@ -375,7 +499,6 @@ def verify_closure_landmarks(before_bytes: Optional[bytes], after_bytes: bytes, 
 
 
 def draft_statutory_notices(ticket: dict[str, Any]) -> dict[str, str]:
-    """Generate statutory Karnataka IPGRS escalation, Section 6 RTI, and DLP Contractor Warranty notices."""
     code = ticket.get("ticket_code", "CP-XXXX")
     ward = f"Ward #{ticket.get('ward_number')} ({ticket.get('ward_name')})" if ticket.get("ward_number") else ticket.get("ward_name", "Bengaluru Ward")
     corp = ticket.get("gba_corporation", "Greater Bengaluru Authority")

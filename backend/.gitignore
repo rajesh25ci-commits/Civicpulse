@@ -1,0 +1,8 @@
+venv/
+__pycache__/
+.env
+*.db
+media/
+uploads/
+node_modules/
+dist/
