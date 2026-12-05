@@ -1,0 +1,119 @@
+{
+  "agencies": {
+    "gba_roads": {
+      "id": "gba_roads",
+      "canonical_category": "Roads",
+      "department": "GBA Engineering & Road Infrastructure",
+      "short_name": "GBA Roads",
+      "helpline": "1533",
+      "whatsapp": "9480685700",
+      "portal": "https://nammabengaluru.org.in",
+      "categories": [
+        "Roads",
+        "Pothole",
+        "Potholes",
+        "Footpaths",
+        "Road Damage",
+        "Road Collapse"
+      ]
+    },
+    "gba_swm": {
+      "id": "gba_swm",
+      "canonical_category": "Sanitation",
+      "department": "GBA Solid Waste Management & SWD",
+      "short_name": "GBA SWM & SWD",
+      "helpline": "1533",
+      "whatsapp": "9480685700",
+      "portal": "https://nammabengaluru.org.in",
+      "categories": [
+        "Sanitation",
+        "Garbage",
+        "Garbage Dump",
+        "Solid Waste",
+        "Blocked Drains",
+        "Open Manhole",
+        "Stormwater Drain",
+        "Waterlogging"
+      ]
+    },
+    "bescom": {
+      "id": "bescom",
+      "canonical_category": "Electrical",
+      "department": "BESCOM (Bangalore Electricity Supply Company)",
+      "short_name": "BESCOM",
+      "helpline": "1912",
+      "whatsapp": "9449844640",
+      "portal": "https://bescom.karnataka.gov.in",
+      "circle_helplines": {
+        "South": "8277884011",
+        "West": "8277884012",
+        "East": "8277884013",
+        "North": "8277884014"
+      },
+      "categories": [
+        "Electrical",
+        "Streetlights",
+        "Broken Streetlight",
+        "Damaged Electric Pole",
+        "Exposed Live Wire",
+        "Exposed Live Wires",
+        "Transformers",
+        "Power Outage"
+      ]
+    },
+    "bwssb": {
+      "id": "bwssb",
+      "canonical_category": "Water Supply",
+      "department": "BWSSB (Bangalore Water Supply and Sewerage Board)",
+      "short_name": "BWSSB",
+      "helpline": "1916",
+      "whatsapp": "8762228888",
+      "portal": "https://bengaluruurban.nic.in/en/department/bangalore-water-supply-and-sewerage-board/",
+      "official_directory": "https://bengaluruurban.nic.in/en/department/bangalore-water-supply-and-sewerage-board/",
+      "categories": [
+        "Water Supply",
+        "Water Pipe Burst",
+        "Sewage Overflow",
+        "Water Leakage",
+        "Drainage Overflow"
+      ]
+    },
+    "btp": {
+      "id": "btp",
+      "canonical_category": "Traffic",
+      "department": "Bengaluru Traffic Police",
+      "short_name": "Bengaluru Traffic Police",
+      "helpline": "1095 / 080-22943030",
+      "whatsapp": null,
+      "portal": "https://btp.gov.in",
+      "categories": [
+        "Traffic",
+        "Traffic Signal Failure",
+        "Road Blockage"
+      ]
+    }
+  },
+  "keyword_rules": [
+    {
+      "keywords": ["road", "pothole", "footpath", "asphalt", "pavement", "tar"],
+      "agency_id": "gba_roads"
+    },
+    {
+      "keywords": ["sanitation", "garbage", "waste", "trash", "swm", "drain", "swd", "manhole", "litter", "dump", "waterlog", "flood"],
+      "agency_id": "gba_swm"
+    },
+    {
+      "keywords": ["electrical", "streetlight", "street light", "light", "wire", "transformer", "electric", "bescom", "pole"],
+      "agency_id": "bescom"
+    },
+    {
+      "keywords": ["water", "pipe", "sewage", "bwssb", "sewer", "leakage", "burst"],
+      "agency_id": "bwssb"
+    },
+    {
+      "keywords": ["traffic", "signal", "blockage", "junction", "congestion"],
+      "agency_id": "btp"
+    }
+  ],
+  "default_agency_id": "gba_roads"
+}

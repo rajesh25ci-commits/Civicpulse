@@ -1,0 +1,47 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.font-mono-timer {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.road-sign-marker {
+  background: transparent;
+  border: none;
+}
+
+@keyframes signPulse {
+  0%, 100% {
+    transform: scale(1);
+    filter: drop-shadow(0 2px 6px rgba(220, 38, 38, 0.45));
+  }
+  50% {
+    transform: scale(1.1);
+    filter: drop-shadow(0 4px 12px rgba(220, 38, 38, 0.85));
+  }
+}
+
+.sign-pulse-open {
+  animation: signPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes sirenFlash {
+  0%, 100% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 6px rgba(190, 18, 60, 0.6));
+  }
+  50% {
+    transform: scale(1.14);
+    filter: drop-shadow(0 0 14px rgba(225, 29, 72, 0.95));
+  }
+}
+
+.sign-flash-escalated {
+  animation: sirenFlash 0.9s ease-in-out infinite;
+}
