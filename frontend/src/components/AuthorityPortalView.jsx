@@ -33,25 +33,39 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
     return () => clearInterval(id);
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [tRes, bRes] = await Promise.all([
-        apiRequest('/api/tickets'),
-        apiRequest('/api/bootstrap'),
-      ]);
-      const list = tRes.tickets || [];
-      setTickets(list);
-      setLeaderboard(bRes.leaderboard || []);
-      setChainValid(Boolean(bRes.chain_valid));
-      setSelectedTicketId((prev) => prev || list[0]?.id || null);
-    } catch (err) {
-      onToast(err.message, 'error');
-    }
-  }, [onToast]);
+  const refreshAll = useCallback(
+    async ({ silent = false } = {}) => {
+      try {
+        const [tRes, bRes] = await Promise.all([
+          apiRequest('/api/tickets'),
+          apiRequest('/api/bootstrap'),
+        ]);
+        const list = tRes.tickets || [];
+        setTickets(list);
+        setLeaderboard(bRes.leaderboard || []);
+        setChainValid(Boolean(bRes.chain_valid));
+        setSelectedTicketId((prev) => {
+          if (prev && list.some((t) => t.id === prev)) return prev;
+          return list[0]?.id || null;
+        });
+      } catch (err) {
+        if (!silent) onToast(err.message, 'error');
+      }
+    },
+    [onToast]
+  );
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll, refreshTrigger]);
+
+  // 3-second real-time auto-sync so live Citizen submissions appear without manual reload
+  useEffect(() => {
+    const pollId = setInterval(() => {
+      refreshAll({ silent: true });
+    }, 3000);
+    return () => clearInterval(pollId);
+  }, [refreshAll]);
 
   const filteredTickets = tickets.filter((t) => {
     if (deptFilter !== 'ALL' && t.category !== deptFilter) return false;

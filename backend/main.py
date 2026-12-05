@@ -449,7 +449,7 @@ def _delete_ticket_media_files(ticket_row: Any) -> list[str]:
         if name and "/" not in name and "\\" not in name and name not in names:
             names.append(name)
 
-    candidate_dirs = [get_uploads_dir(), BASE_DIR / "backend" / "media"]
+    candidate_dirs = [get_uploads_dir(), BASE_DIR / "backend" / "media", BASE_DIR / "uploads"]
     deleted: list[str] = []
     for name in names:
         for folder in candidate_dirs:
@@ -914,7 +914,7 @@ async def create_ticket(
             if drift_m > EXIF_MAX_DISTANCE_METERS:
                 raise HTTPException(status_code=400, detail=f"EXIF GPS mismatch ({drift_m:.1f}m > 30m limit).")
 
-            # Run fast local YuNet (<30ms) + Haar fallback face/plate redaction BEFORE saving or calling Gemini
+            # Run fast local YuNet (<30ms) + nighttime contrast normalization BEFORE saving
             redacted_jpeg, redaction_stats = redact_image_pii_and_strip_metadata(
                 raw_bytes,
                 verified_lat=latitude,
@@ -924,16 +924,27 @@ async def create_ticket(
             img_name = f"citizen_{file_token}.jpg"
             (uploads_dir / img_name).write_bytes(redacted_jpeg)
             media_type = "image"
-            before_image_url = f"/uploads/{img_name}"
+            before_image_url = f"/media/{img_name}"
             media_url = before_image_url
-            ai_triage = analyze_hazard_media(
-                redacted_jpeg,
-                submitted_category=category,
-                canonical_category=canonical_cat,
-                description=description,
-                ward_info=jurisdiction,
-                video_bytes=None,
-            )
+            try:
+                ai_triage = analyze_hazard_media(
+                    redacted_jpeg,
+                    submitted_category=category,
+                    canonical_category=canonical_cat,
+                    description=description,
+                    ward_info=jurisdiction,
+                    video_bytes=None,
+                )
+            except Exception as exc:
+                logger.warning("Non-fatal AI triage fallback in create_ticket: %s", exc)
+                ai_triage = analyze_hazard_media(
+                    b"",
+                    submitted_category=category,
+                    canonical_category=canonical_cat,
+                    description=description,
+                    ward_info=jurisdiction,
+                    video_bytes=None,
+                )
         else:
             exif_lat, exif_lng = round(latitude, 6), round(longitude, 6)
             redacted_jpeg, redacted_video_bytes, redaction_stats = redact_video_in_temp_and_extract_frame(
@@ -944,23 +955,36 @@ async def create_ticket(
             )
             preview_name = f"citizen_{file_token}_frame.jpg"
             (uploads_dir / preview_name).write_bytes(redacted_jpeg)
-            before_image_url = f"/uploads/{preview_name}"
+            before_image_url = f"/media/{preview_name}"
             if redacted_video_bytes:
                 vid_ext = redaction_stats.get("video_ext") or ".webm"
                 vid_name = f"citizen_{file_token}{vid_ext}"
                 (uploads_dir / vid_name).write_bytes(redacted_video_bytes)
-                media_url = f"/uploads/{vid_name}"
+                media_url = f"/media/{vid_name}"
             else:
                 media_url = before_image_url
             media_type = "video"
-            ai_triage = analyze_hazard_media(
-                redacted_jpeg,
-                submitted_category=category,
-                canonical_category=canonical_cat,
-                description=description,
-                ward_info=jurisdiction,
-                video_bytes=redacted_video_bytes,
-            )
+            try:
+                ai_triage = analyze_hazard_media(
+                    redacted_jpeg,
+                    submitted_category=category,
+                    canonical_category=canonical_cat,
+                    description=description,
+                    ward_info=jurisdiction,
+                    video_bytes=redacted_video_bytes,
+                )
+            except Exception as exc:
+                logger.warning("Non-fatal AI video triage fallback in create_ticket: %s", exc)
+                ai_triage = analyze_hazard_media(
+                    b"",
+                    submitted_category=category,
+                    canonical_category=canonical_cat,
+                    description=description,
+                    ward_info=jurisdiction,
+                    video_bytes=None,
+                )
+        if not before_image_url:
+            raise HTTPException(status_code=500, detail="Media persistence check failed: before_image_url missing.")
     except HTTPException:
         raise
     except ValueError as exc:
@@ -1293,7 +1317,7 @@ async def resolve_ticket(
                 )
                 after_name = f"closure_{file_token}.jpg"
                 (uploads_dir / after_name).write_bytes(redacted_after)
-                after_url = f"/uploads/{after_name}"
+                after_url = f"/media/{after_name}"
             else:
                 redacted_after, _, redaction_stats = redact_video_in_temp_and_extract_frame(
                     raw_bytes,
@@ -1303,7 +1327,7 @@ async def resolve_ticket(
                 )
                 after_name = f"closure_{file_token}_frame.jpg"
                 (uploads_dir / after_name).write_bytes(redacted_after)
-                after_url = f"/uploads/{after_name}"
+                after_url = f"/media/{after_name}"
         except HTTPException:
             raise
         except ValueError as exc:
@@ -1547,7 +1571,7 @@ async def replace_ticket_media(
                 img_name = f"citizen_{file_token}.jpg"
                 (uploads_dir / img_name).write_bytes(redacted_jpeg)
                 new_media_type = "image"
-                new_before_url = f"/uploads/{img_name}"
+                new_before_url = f"/media/{img_name}"
                 new_media_url = new_before_url
             else:
                 exif_lat, exif_lng = round(latitude, 6), round(longitude, 6)
@@ -1559,12 +1583,12 @@ async def replace_ticket_media(
                 )
                 preview_name = f"citizen_{file_token}_frame.jpg"
                 (uploads_dir / preview_name).write_bytes(redacted_jpeg)
-                new_before_url = f"/uploads/{preview_name}"
+                new_before_url = f"/media/{preview_name}"
                 if redacted_video_bytes:
                     vid_ext = redaction_stats.get("video_ext") or ".webm"
                     vid_name = f"citizen_{file_token}{vid_ext}"
                     (uploads_dir / vid_name).write_bytes(redacted_video_bytes)
-                    new_media_url = f"/uploads/{vid_name}"
+                    new_media_url = f"/media/{vid_name}"
                 else:
                     new_media_url = new_before_url
                 new_media_type = "video"
@@ -1749,7 +1773,11 @@ _MEDIA_MIME_MAP = {
 def serve_redacted_upload(filename: str):
     if "/" in filename or "\\" in filename:
         raise HTTPException(status_code=404, detail="Invalid filename.")
-    for folder in (get_uploads_dir().resolve(), (BASE_DIR / "backend" / "media").resolve()):
+    for folder in (
+        get_uploads_dir().resolve(),
+        (BASE_DIR / "backend" / "media").resolve(),
+        (BASE_DIR / "uploads").resolve(),
+    ):
         target = (folder / filename).resolve()
         if target.parent == folder and target.is_file():
             mime = _MEDIA_MIME_MAP.get(target.suffix.lower())

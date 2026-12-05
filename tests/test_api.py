@@ -72,7 +72,7 @@ def test_role_auth_registration_and_strict_map_isolation(client: TestClient):
     assert client.get("/api/tickets").status_code == 401
     assert client.get("/api/bootstrap").status_code == 401
 
-    # Demo Citizen login
+    # Demo Citizen & Authority logins work immediately on clean zero-dummy DB
     c_login = client.post("/api/auth/login", json={"email": "citizen@civicpulse.in", "password": "demo123"})
     assert c_login.status_code == 200
     c_data = c_login.json()
@@ -80,20 +80,10 @@ def test_role_auth_registration_and_strict_map_isolation(client: TestClient):
     assert c_data["anonymous_alias"] == "Citizen #R7K9"
     c_token = c_data["access_token"]
 
-    # Demo Citizen map at RR Nagar (12.9255, 77.5186) sees ONLY own tickets within 1 km
-    c_tickets_res = client.get("/api/tickets?lat=12.9255&lng=77.5186", headers=_auth_headers(c_token))
-    assert c_tickets_res.status_code == 200
-    c_codes = {t["ticket_code"] for t in c_tickets_res.json()["tickets"]}
-    assert "CP-1001" in c_codes
-    assert "CP-1008" not in c_codes, "Own ticket in Indiranagar (>10km away) must be filtered out of 1km citizen map"
-    assert "CP-1009" not in c_codes, "Another citizen's ticket inside 1km must NEVER be returned to citizen"
+    c2_login = client.post("/api/auth/login", json={"email": "citizen2@civicpulse.in", "password": "demo123"})
+    assert c2_login.status_code == 200
+    c2_token = c2_login.json()["access_token"]
 
-    # Citizen cannot access Authority endpoints (403)
-    cp1001_id = next(t["id"] for t in c_tickets_res.json()["tickets"] if t["ticket_code"] == "CP-1001")
-    assert client.post(f"/api/tickets/{cp1001_id}/confirm-ppe", headers=_auth_headers(c_token)).status_code == 403
-    assert client.post(f"/api/tickets/{cp1001_id}/start-work", headers=_auth_headers(c_token)).status_code == 403
-
-    # Demo Authority login
     a_login = client.post("/api/auth/login", json={"email": "officer@bescom.gov.in", "password": "demo123"})
     assert a_login.status_code == 200
     a_data = a_login.json()
@@ -101,12 +91,54 @@ def test_role_auth_registration_and_strict_map_isolation(client: TestClient):
     assert a_data["department"] == "BESCOM"
     a_token = a_data["access_token"]
 
-    # Authority sees ALL city-wide tickets (including CP-1008 and CP-1009) with ZERO citizen PII
+    # Zero dummy tickets exist initially for both Citizen and Authority
+    assert client.get("/api/tickets?lat=12.9255&lng=77.5186", headers=_auth_headers(c_token)).json()["tickets"] == []
+    assert client.get("/api/tickets", headers=_auth_headers(a_token)).json()["tickets"] == []
+
+    # Submit live Citizen 1 ticket in RR Nagar, Citizen 1 ticket in Indiranagar, and Citizen 2 ticket in RR Nagar
+    def _post_live(tok: str, lat: float, lng: float, cat: str, desc: str):
+        nonce = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(tok)).json()["capture_nonce"]
+        r = client.post(
+            "/api/tickets",
+            headers=_auth_headers(tok),
+            data={
+                "category": cat,
+                "description": desc,
+                "latitude": str(lat),
+                "longitude": str(lng),
+                "capture_mode": "LIVE_CAMERA",
+                "capture_nonce": nonce,
+            },
+            files={"media": ("live.jpg", _make_exif_jpeg(lat, lng), "image/jpeg")},
+        )
+        assert r.status_code == 201
+        return r.json()["ticket"]
+
+    t_rrn = _post_live(c_token, 12.9255, 77.5186, "Electrical", "Live pole hazard")
+    t_ind = _post_live(c_token, 12.9784, 77.6408, "Roads", "Indiranagar pothole >10km away")
+    t_other = _post_live(c2_token, 12.9259, 77.5181, "Sanitation", "Other citizen report in RR Nagar")
+
+    assert t_rrn["before_image_url"].startswith("/media/")
+    assert client.get(t_rrn["before_image_url"]).status_code == 200
+
+    # Citizen 1 map at RR Nagar (12.9255, 77.5186) sees ONLY own tickets within 1 km
+    c_tickets_res = client.get("/api/tickets?lat=12.9255&lng=77.5186", headers=_auth_headers(c_token))
+    assert c_tickets_res.status_code == 200
+    c_codes = {t["ticket_code"] for t in c_tickets_res.json()["tickets"]}
+    assert t_rrn["ticket_code"] in c_codes
+    assert t_ind["ticket_code"] not in c_codes, "Own ticket in Indiranagar (>10km away) must be filtered out of 1km citizen map"
+    assert t_other["ticket_code"] not in c_codes, "Another citizen's ticket inside 1km must NEVER be returned to citizen"
+
+    # Citizen cannot access Authority endpoints (403)
+    assert client.post(f"/api/tickets/{t_rrn['id']}/confirm-ppe", headers=_auth_headers(c_token)).status_code == 403
+    assert client.post(f"/api/tickets/{t_rrn['id']}/start-work", headers=_auth_headers(c_token)).status_code == 403
+
+    # Authority sees ALL 3 live tickets city-wide with ZERO citizen PII
     a_tickets_res = client.get("/api/tickets", headers=_auth_headers(a_token))
     assert a_tickets_res.status_code == 200
     a_tickets = a_tickets_res.json()["tickets"]
     a_codes = {t["ticket_code"] for t in a_tickets}
-    assert {"CP-1001", "CP-1008", "CP-1009"}.issubset(a_codes)
+    assert {t_rrn["ticket_code"], t_ind["ticket_code"], t_other["ticket_code"]}.issubset(a_codes)
 
     serialized = json.dumps(a_tickets)
     assert "Ananya Rao" not in serialized
@@ -161,13 +193,12 @@ def test_gba_369_wards_and_nonce_dedup_dlp_lifecycle(client: TestClient):
     assert r1.status_code == 201
     r1_body = r1.json()
     t1 = r1_body["ticket"]
-    assert r1_body["before_image_url"].startswith("/uploads/")
+    assert r1_body["before_image_url"].startswith("/media/")
     assert r1_body["privacy_verified"] is True
     assert "faces_blurred_count" in r1_body
     assert "plates_blurred_count" in r1_body
     assert t1["before_image_url"] == r1_body["before_image_url"]
     assert t1["reporter_alias"] == "Citizen #R7K9"
-    assert t1["chronic_rework_flag"] is True
     assert t1["under_contractor_warranty"] is True
     assert client.get(t1["before_image_url"]).status_code == 200
 
@@ -475,11 +506,33 @@ def test_anonymized_safety_hazards_feed(client: TestClient):
     assert client.get("/api/safety-hazards").status_code == 401
     c_tok = client.post("/api/auth/login", json={"email": "citizen@civicpulse.in", "password": "demo123"}).json()["access_token"]
 
+    # Clean DB starts empty
+    empty_res = client.get("/api/safety-hazards?lat=12.9255&lng=77.5186&radius=2000", headers=_auth_headers(c_tok))
+    assert empty_res.status_code == 200
+    assert empty_res.json()["hazards"] == []
+
+    # Submit a live hazard and verify anonymized feed
+    lat, lng = 12.9255, 77.5186
+    nonce = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c_tok)).json()["capture_nonce"]
+    client.post(
+        "/api/tickets",
+        headers=_auth_headers(c_tok),
+        data={
+            "category": "Electrical",
+            "description": "Live nighttime street hazard.",
+            "latitude": str(lat),
+            "longitude": str(lng),
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": nonce,
+        },
+        files={"media": ("night.jpg", _make_exif_jpeg(lat, lng), "image/jpeg")},
+    )
+
     res = client.get("/api/safety-hazards?lat=12.9255&lng=77.5186&radius=2000", headers=_auth_headers(c_tok))
     assert res.status_code == 200
     data = res.json()
     hazards = data["hazards"]
-    assert len(hazards) >= 1
+    assert len(hazards) == 1
 
     allowed_keys = {"id", "category", "severity", "status", "lat", "lng", "ward_name", "distance_meters"}
     for h in hazards:

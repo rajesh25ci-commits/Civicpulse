@@ -213,6 +213,9 @@ def _detect_faces_yunet(bgr_img, padding_ratio: float = 0.25) -> Optional[list[t
         det_w, det_h = w_img, h_img
         det_img = bgr_img
 
+    # Mild auto-brightness/contrast normalization for nighttime/low-light face detection
+    det_img = cv2.convertScaleAbs(det_img, alpha=1.15, beta=15)
+
     scale_x = float(w_img) / float(det_w)
     scale_y = float(h_img) / float(det_h)
 
@@ -277,7 +280,7 @@ def _detect_opencv_boxes(
             gw, gh = w_img, h_img
             inv_x, inv_y = 1.0, 1.0
 
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(cv2.convertScaleAbs(small, alpha=1.15, beta=15), cv2.COLOR_BGR2GRAY)
         equalized = cv2.equalizeHist(gray)
         detect_kwargs = {"scaleFactor": 1.08, "minNeighbors": 3, "minSize": (18, 18)}
 
