@@ -19,7 +19,7 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
   const [chainValid, setChainValid] = useState(true);
   const [deptFilter, setDeptFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
-  const [selectedArea, setSelectedArea] = useState('ALL');
+  const [selectedArea, setSelectedArea] = useState(null);
   const [activeTier, setActiveTier] = useState(() => Number(user?.authority_tier || 1));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [expandedVoterRolls, setExpandedVoterRolls] = useState({});
@@ -155,20 +155,16 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
     [unresolvedAll]
   );
 
-  // Scope workspace pending tickets by selectedArea and activeTier presentation filter
+  // Scope workspace pending tickets ONLY when an area is explicitly selected
   const visiblePendingQueue = useMemo(() => {
-    let list = unresolvedAll;
-    if (selectedArea !== 'ALL') {
-      list = list.filter((t) => (t.area_name || 'RR Nagar') === selectedArea);
-    }
+    if (!selectedArea) return [];
+    const list = unresolvedAll.filter((t) => (t.area_name || 'RR Nagar') === selectedArea);
     if (activeTier === 2) {
       const t2 = list.filter((t) => Number(t.escalation_level || 1) >= 2);
       if (t2.length > 0) return t2;
     } else if (activeTier === 3) {
       const t3 = list.filter((t) => Number(t.escalation_level || 1) >= 3);
       if (t3.length > 0) return t3;
-    } else if (activeTier === 4) {
-      return list;
     }
     return list;
   }, [unresolvedAll, selectedArea, activeTier]);
@@ -177,12 +173,11 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
     const groups = {};
     for (const t of completedAll) {
       const area = t.area_name || 'RR Nagar';
-      if (selectedArea !== 'ALL' && area !== selectedArea) continue;
       if (!groups[area]) groups[area] = [];
       groups[area].push(t);
     }
     return Object.entries(groups);
-  }, [completedAll, selectedArea]);
+  }, [completedAll]);
 
   const selectedTicket = tickets.find((t) => t.id === selectedTicketId) || tickets[0] || null;
 
@@ -666,25 +661,6 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
             </div>
 
             <div className={`p-3 space-y-1.5 ${mobileMenuOpen ? 'block' : 'hidden lg:block'}`}>
-              <button
-                type="button"
-                onClick={() => setSelectedArea('ALL')}
-                className={`w-full text-left px-3 py-2.5 rounded-xl flex items-center justify-between text-xs font-extrabold transition-all ${
-                  selectedArea === 'ALL'
-                    ? 'bg-[#F59E0B] text-[#0F172A] shadow'
-                    : 'bg-slate-900/70 text-slate-200 hover:bg-slate-800 border border-slate-800'
-                }`}
-              >
-                <span>📍 All Pending Areas</span>
-                <span
-                  className={`px-2 py-0.5 rounded-full font-mono-timer text-[11px] font-black ${
-                    selectedArea === 'ALL' ? 'bg-[#0F172A] text-[#F59E0B]' : 'bg-[#1E3A8A] text-white'
-                  }`}
-                >
-                  {unresolvedAll.length}
-                </span>
-              </button>
-
               {areaSummaries.length === 0 ? (
                 <div className="text-xs text-slate-400 text-center py-4">
                   No unresolved spots in active queue.
@@ -737,70 +713,27 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
 
           {/* 2. Right Main Active Pending Workspace */}
           <div className="lg:col-span-9 space-y-5">
-            {/* Area-Tagged Cluster Cards Bar */}
-            {areaSummaries.length > 0 && (
-              <section className="space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-extrabold uppercase tracking-wider text-[#0F172A]">
-                    📍 Area-Tagged Problem Clusters ({areaSummaries.length})
-                  </h3>
-                  {selectedArea !== 'ALL' && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedArea('ALL')}
-                      className="px-3 py-1 rounded-lg bg-[#0F172A] text-[#F59E0B] text-xs font-extrabold border border-[#D97706]"
-                    >
-                      ← All Areas
-                    </button>
-                  )}
+            {!selectedArea ? (
+              <div className="bg-white rounded-2xl border-2 border-dashed border-[#1E3A8A]/30 p-10 text-center shadow-sm">
+                <div className="text-sm sm:text-base font-extrabold text-[#0F172A]">
+                  👈 Click an area in the left menu to view and resolve its pending problems.
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-                  {areaSummaries.map((ar) => {
-                    const isSel = selectedArea === ar.areaName;
-                    return (
-                      <button
-                        key={ar.areaName}
-                        type="button"
-                        onClick={() => setSelectedArea(isSel ? 'ALL' : ar.areaName)}
-                        className={`text-left rounded-xl p-3.5 border-2 transition-all shadow-sm ${
-                          ar.redCriticalCount > 0
-                            ? isSel
-                              ? 'bg-red-50 border-red-600 ring-2 ring-red-400/40'
-                              : 'bg-white border-red-400 hover:border-red-600'
-                            : isSel
-                            ? 'bg-blue-50 border-[#1E3A8A] ring-2 ring-amber-400/40'
-                            : 'bg-white border-[#1E3A8A]/25 hover:border-[#1E3A8A]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-black text-[#0F172A]">📍 {ar.areaName}</span>
-                          {ar.redCriticalCount > 0 && (
-                            <span className="px-2 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-black">
-                              🚩 {ar.redCriticalCount} RED CRITICAL
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-2 flex items-center justify-between text-xs text-slate-600">
-                          <span>
-                            <strong>{ar.pendingCount}</strong> Active ({ar.mergedCount} Merged • {ar.singleCount} Single)
-                          </span>
-                          <span className="font-mono-timer font-extrabold text-[#1E3A8A]">
-                            🗳️ {ar.totalVotes} Votes
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
-
-            {/* Active Unresolved Work Queue */}
+              </div>
+            ) : (
             <section className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-lg font-extrabold text-slate-900">
-                  {selectedArea === 'ALL' ? 'All Pending Areas' : `📍 ${selectedArea} — Pending Work`} ({visiblePendingQueue.length})
-                </h3>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h3 className="text-lg font-extrabold text-slate-900">
+                    {selectedArea} — Pending Work ({visiblePendingQueue.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedArea(null)}
+                    className="px-3 py-1 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-[#F59E0B] text-xs font-extrabold border border-[#D97706]"
+                  >
+                    ✕ Close Area
+                  </button>
+                </div>
                 <span className="text-xs font-bold text-[#1E3A8A]">
                   Viewing {TIER_DEFINITIONS.find((d) => d.tier === activeTier)?.short}:{' '}
                   {TIER_DEFINITIONS.find((d) => d.tier === activeTier)?.title}
@@ -809,7 +742,7 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
 
               {visiblePendingQueue.length === 0 ? (
                 <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-                  Zero active pending hazards in this view.
+                  Zero active pending hazards in this area.
                 </div>
               ) : (
                 visiblePendingQueue.map((t) => {
@@ -1150,6 +1083,7 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
                 })
               )}
             </section>
+            )}
           </div>
         </div>
 
@@ -1158,23 +1092,12 @@ export default function AuthorityPortalView({ user, onSignOut, onToast, onOpenAu
           <div className="px-6 py-4 bg-[#0F172A] text-white border-b-2 border-emerald-500 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-base font-extrabold text-white">
-                ✅ Completion History by Area ({completedAll.length} Probation / Solved)
+                ✅ Area-Wise Completion History ({completedAll.length} Probation / Solved)
               </h3>
               <p className="text-xs text-slate-300">
-                {selectedArea === 'ALL'
-                  ? 'Showing completed & 72h probation repairs grouped across all areas'
-                  : `Showing completed & 72h probation history for 📍 ${selectedArea}`}
+                Completed &amp; 72h provisional repairs grouped by area across Bengaluru
               </p>
             </div>
-            {selectedArea !== 'ALL' && (
-              <button
-                type="button"
-                onClick={() => setSelectedArea('ALL')}
-                className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-bold border border-slate-600"
-              >
-                Show All Areas
-              </button>
-            )}
           </div>
 
           {completedGroupedByArea.length === 0 ? (
