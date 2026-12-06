@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 from PIL import Image, ImageDraw
 
-from backend.geo_router import resolve_jurisdiction
+from backend.geo_router import resolve_area_name, resolve_jurisdiction
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "civicpulse.db"
@@ -100,6 +100,18 @@ def _create_seed_redacted_jpeg(
     return f"/media/{filename}"
 
 
+def _ensure_user_columns(cursor: sqlite3.Cursor) -> None:
+    """Safely migrate existing users columns if DB predates latest RBAC schema."""
+    existing_cols = {
+        row[1] for row in cursor.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if "authority_tier" not in existing_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN authority_tier INTEGER NOT NULL DEFAULT 0")
+    cursor.execute(
+        "UPDATE users SET authority_tier = 4 WHERE role = 'AUTHORITY' AND (authority_tier IS NULL OR authority_tier = 0)"
+    )
+
+
 def _ensure_ticket_columns(cursor: sqlite3.Cursor) -> None:
     """Safely migrate existing civic_tickets columns if DB predates latest schema."""
     existing_cols = {
@@ -112,6 +124,17 @@ def _ensure_ticket_columns(cursor: sqlite3.Cursor) -> None:
         "plates_blurred_count": "INTEGER NOT NULL DEFAULT 0",
         "privacy_verified": "INTEGER NOT NULL DEFAULT 1",
         "media_purged": "INTEGER NOT NULL DEFAULT 0",
+        "evidence_photos": "TEXT DEFAULT '[]'",
+        "area_name": "TEXT NOT NULL DEFAULT 'RR Nagar'",
+        "vote_count": "INTEGER NOT NULL DEFAULT 1",
+        "voter_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+        "corroborating_media_json": "TEXT NOT NULL DEFAULT '[]'",
+        "escalation_level": "INTEGER NOT NULL DEFAULT 1",
+        "escalation_reason": "TEXT NOT NULL DEFAULT ''",
+        "payment_frozen": "INTEGER NOT NULL DEFAULT 0",
+        "aee_warning_issued": "INTEGER NOT NULL DEFAULT 0",
+        "zonal_show_cause_issued": "INTEGER NOT NULL DEFAULT 0",
+        "contractor_blacklist_flagged": "INTEGER NOT NULL DEFAULT 0",
     }
     for col, col_def in migrations.items():
         if col not in existing_cols:
@@ -121,6 +144,34 @@ def _ensure_ticket_columns(cursor: sqlite3.Cursor) -> None:
     cursor.execute(
         "UPDATE civic_tickets SET before_image_url = before_photo_url WHERE (before_image_url IS NULL OR before_image_url = '') AND before_photo_url != ''"
     )
+    # Backfill evidence_photos array with initial before_image_url if empty
+    cursor.execute(
+        "UPDATE civic_tickets SET evidence_photos = json_array(before_image_url) "
+        "WHERE (evidence_photos IS NULL OR evidence_photos = '' OR evidence_photos = '[]') "
+        "AND before_image_url IS NOT NULL AND before_image_url != ''"
+    )
+    cursor.execute(
+        "UPDATE civic_tickets SET corroborating_media_json = evidence_photos "
+        "WHERE (corroborating_media_json IS NULL OR corroborating_media_json = '' OR corroborating_media_json = '[]') "
+        "AND evidence_photos IS NOT NULL AND evidence_photos != '[]'"
+    )
+    # Backfill initial voter_ids_json from reporter_alias if empty
+    rows = cursor.execute(
+        "SELECT id, reporter_alias, created_at, latitude, longitude, ward_name, area_name, voter_ids_json FROM civic_tickets"
+    ).fetchall()
+    for row in rows:
+        updates = []
+        params: list[Any] = []
+        if not row["voter_ids_json"] or row["voter_ids_json"] == "[]":
+            updates.append("voter_ids_json = ?")
+            params.append(json.dumps([{"citizen_id": row["reporter_alias"], "voted_at": row["created_at"]}]))
+        resolved_area = resolve_area_name(row["latitude"], row["longitude"], row["ward_name"])
+        if not row["area_name"] or (row["area_name"] == "RR Nagar" and resolved_area != "RR Nagar"):
+            updates.append("area_name = ?")
+            params.append(resolved_area)
+        if updates:
+            params.append(row["id"])
+            cursor.execute(f"UPDATE civic_tickets SET {', '.join(updates)} WHERE id = ?", params)
 
 
 def append_audit_log(
@@ -212,6 +263,7 @@ def init_db() -> None:
                 email TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL CHECK (role IN ('CITIZEN', 'AUTHORITY')),
+                authority_tier INTEGER NOT NULL DEFAULT 0,
                 anonymous_alias TEXT NOT NULL,
                 department TEXT,
                 gba_corporation TEXT DEFAULT 'Bengaluru West City Corporation',
@@ -219,6 +271,7 @@ def init_db() -> None:
             )
             """
         )
+        _ensure_user_columns(cursor)
 
         cursor.execute(
             """
@@ -228,6 +281,21 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 used_at TEXT
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS email_otps (
+                email TEXT PRIMARY KEY,
+                otp_hash TEXT NOT NULL,
+                full_name TEXT DEFAULT '',
+                role TEXT DEFAULT 'CITIZEN',
+                verified INTEGER NOT NULL DEFAULT 0,
+                verification_token TEXT DEFAULT '',
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
             )
             """
         )
@@ -268,6 +336,17 @@ def init_db() -> None:
                 plates_blurred_count INTEGER NOT NULL DEFAULT 0,
                 privacy_verified INTEGER NOT NULL DEFAULT 1,
                 media_purged INTEGER NOT NULL DEFAULT 0,
+                evidence_photos TEXT DEFAULT '[]',
+                area_name TEXT NOT NULL DEFAULT 'RR Nagar',
+                vote_count INTEGER NOT NULL DEFAULT 1,
+                voter_ids_json TEXT NOT NULL DEFAULT '[]',
+                corroborating_media_json TEXT NOT NULL DEFAULT '[]',
+                escalation_level INTEGER NOT NULL DEFAULT 1,
+                escalation_reason TEXT NOT NULL DEFAULT '',
+                payment_frozen INTEGER NOT NULL DEFAULT 0,
+                aee_warning_issued INTEGER NOT NULL DEFAULT 0,
+                zonal_show_cause_issued INTEGER NOT NULL DEFAULT 0,
+                contractor_blacklist_flagged INTEGER NOT NULL DEFAULT 0,
                 latitude REAL NOT NULL,
                 longitude REAL NOT NULL,
                 gba_corporation TEXT NOT NULL,
@@ -333,47 +412,94 @@ def init_db() -> None:
 
         now = _utc_now()
 
-        if cursor.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            cursor.executemany(
-                """
-                INSERT INTO users (
-                    full_name, email, password_hash, role, anonymous_alias,
-                    department, gba_corporation, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        "Ananya Rao",
-                        "citizen@civicpulse.in",
-                        hash_password("demo123"),
-                        "CITIZEN",
-                        "Citizen #R7K9",
-                        None,
-                        "Bengaluru West City Corporation",
-                        _iso(now - timedelta(days=30)),
-                    ),
-                    (
-                        "Inspector Karthik Hegde",
-                        "officer@bescom.gov.in",
-                        hash_password("demo123"),
-                        "AUTHORITY",
-                        "BESCOM Authority",
-                        "BESCOM",
-                        "Bengaluru West City Corporation",
-                        _iso(now - timedelta(days=30)),
-                    ),
-                    (
-                        "Vikram Deshmukh",
-                        "citizen2@civicpulse.in",
-                        hash_password("demo123"),
-                        "CITIZEN",
-                        "Citizen #M4P2",
-                        None,
-                        "Bengaluru West City Corporation",
-                        _iso(now - timedelta(days=25)),
-                    ),
-                ],
-            )
+        demo_accounts = [
+            (
+                "Ananya Rao",
+                "citizen@civicpulse.in",
+                hash_password("demo123"),
+                "CITIZEN",
+                0,
+                "Citizen #R7K9",
+                None,
+                "Bengaluru West City Corporation",
+                _iso(now - timedelta(days=30)),
+            ),
+            (
+                "Inspector Karthik Hegde",
+                "officer@bescom.gov.in",
+                hash_password("demo123"),
+                "AUTHORITY",
+                4,
+                "BESCOM Authority (Tier 4)",
+                "BESCOM",
+                "Bengaluru West City Corporation",
+                _iso(now - timedelta(days=30)),
+            ),
+            (
+                "Vikram Deshmukh",
+                "citizen2@civicpulse.in",
+                hash_password("demo123"),
+                "CITIZEN",
+                0,
+                "Citizen #M4P2",
+                None,
+                "Bengaluru West City Corporation",
+                _iso(now - timedelta(days=25)),
+            ),
+            (
+                "JE Ramesh Gowda (Ward Field Engineer)",
+                "je.rrnagar@gba.gov.in",
+                hash_password("demo123"),
+                "AUTHORITY",
+                1,
+                "GBA Tier 1 Field Engineer",
+                "GBA",
+                "Bengaluru West City Corporation",
+                _iso(now - timedelta(days=20)),
+            ),
+            (
+                "AEE Kavitha Rao (Sub-Division AEE)",
+                "aee.west@gba.gov.in",
+                hash_password("demo123"),
+                "AUTHORITY",
+                2,
+                "GBA Tier 2 Sub-Division AEE",
+                "GBA",
+                "Bengaluru West City Corporation",
+                _iso(now - timedelta(days=20)),
+            ),
+            (
+                "JC Arvind Shetty (Zonal Joint Commissioner)",
+                "jc.west@gba.gov.in",
+                hash_password("demo123"),
+                "AUTHORITY",
+                3,
+                "GBA Tier 3 Zonal Commissioner",
+                "GBA",
+                "Bengaluru West City Corporation",
+                _iso(now - timedelta(days=20)),
+            ),
+            (
+                "Chief Commissioner M. Deepa (GBA)",
+                "commissioner@gba.gov.in",
+                hash_password("demo123"),
+                "AUTHORITY",
+                4,
+                "GBA Tier 4 Chief Commissioner",
+                "GBA",
+                "Bengaluru Central City Corporation",
+                _iso(now - timedelta(days=20)),
+            ),
+        ]
+        cursor.executemany(
+            """
+            INSERT OR IGNORE INTO users (
+                full_name, email, password_hash, role, authority_tier, anonymous_alias,
+                department, gba_corporation, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            demo_accounts,
+        )
 
         if cursor.execute("SELECT COUNT(*) FROM dlp_contracts").fetchone()[0] == 0:
             cursor.executemany(

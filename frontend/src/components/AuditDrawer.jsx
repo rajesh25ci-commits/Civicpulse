@@ -89,10 +89,11 @@ export default function AuditDrawer({
   };
 
   const handleDeleteTicket = async () => {
+    if (!window.confirm('Remove this completed ticket from your history?')) return;
     setMediaBusy(true);
     try {
       const res = await apiRequest(`/api/tickets/${activeTicket.id}`, { method: 'DELETE' });
-      onToast?.(res.message, 'info');
+      onToast?.(res.message || 'Completed ticket removed from your history.', 'info');
       onTicketDeleted?.();
     } catch (err) {
       onToast?.(err.message, 'error');
@@ -217,12 +218,12 @@ export default function AuditDrawer({
                     </button>
                   )}
 
-                  {isCitizen && ['OPEN', 'ESCALATED'].includes(activeTicket.status) && (activeTicket.report_count ?? 1) === 1 && (
+                  {isCitizen && (activeTicket.status === 'SOLVED' || activeTicket.status === 'RESOLVED') && (
                     <button
                       type="button"
                       disabled={mediaBusy}
                       onClick={handleDeleteTicket}
-                      className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold"
+                      className="px-3 py-1.5 rounded-full bg-white hover:bg-rose-50 text-rose-600 border border-rose-300 text-[11px] font-extrabold"
                     >
                       🗑️ Delete
                     </button>

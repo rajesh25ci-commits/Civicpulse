@@ -290,6 +290,102 @@ def detect_pii_boxes_with_gemini(image_bytes: bytes) -> dict[str, list[list[floa
     return {"faces": [], "plates": []}
 
 
+_CATEGORY_BOX_LABELS = {
+    "Roads": "Pothole",
+    "Garbage & Solid Waste": "Garbage Dump",
+    "Sanitation": "Open Manhole",
+    "Electrical": "Live Wire / Pole",
+    "Water Supply": "Waterlogging / Leak",
+    "Traffic": "Traffic Hazard",
+}
+
+
+def verify_hazard_relevance_and_boxes(
+    image_bytes: Optional[bytes],
+    submitted_category: str,
+    canonical_category: str,
+    description: str,
+    video_bytes: Optional[bytes] = None,
+) -> dict[str, Any]:
+    """
+    Strict Gemini Vision relevance gate + hazard bounding box locator.
+    Verifies the live photo or video actually contains a matching real-world civic hazard
+    (not an indoor/irrelevant shot or screen re-capture), returning normalized [ymin, xmin, ymax, xmax]
+    hazard boxes and confidence scores for sharp #EF4444 rendering.
+    """
+    default_label = _CATEGORY_BOX_LABELS.get(canonical_category, submitted_category or "Hazard")
+    client = _get_gemini_client()
+    if client is None or genai_types is None or not image_bytes:
+        return {
+            "relevant": True,
+            "reason": "offline_bypass",
+            "hazard_boxes": [],
+        }
+
+    prompt = (
+        "You are CivicPulse AI's strict evidence verification engine for Bengaluru civic reporting. "
+        f"Selected civic category: {submitted_category} (Track: {canonical_category}, expected defect: {default_label}). "
+        f"Citizen description: {description}. "
+        "Task 1 (Strict Relevance Gate): Determine whether this capture depicts a real-world outdoor civic/road hazard "
+        "relevant to the selected category (pothole, open manhole/drain, garbage dump, waterlogging/pipe leak, damaged electric pole/wire, or traffic hazard). "
+        "Reject (hazard_detected=false) ONLY if it is clearly an indoor room/wall/ceiling/desk/selfie with no civic hazard, an irrelevant object, or a photo/video of another phone/laptop screen. "
+        "Note: A clean dark semi-transparent top-left HUD card showing Location/Date/Time and a live red #EF4444 hazard bounding box on the image are CivicPulse's legitimate live-camera overlays, NOT a screen re-capture. "
+        "Outdoor hazards captured at night or in low lighting are VALID if a road surface or civic defect is present. "
+        "Task 2 (Hazard Bounding Boxes): Locate the visible civic defect region(s) in normalized 0-1000 [ymin, xmin, ymax, xmax] coordinates with a confidence score (0.50-0.99). "
+        "Respond strictly as JSON: "
+        '{"hazard_detected": true, "reason": "<short reason>", '
+        '"hazard_boxes": [{"box": [ymin, xmin, ymax, xmax], "label": "' + default_label + '", "confidence": 0.91}]}'
+    )
+
+    try:
+        contents: list[Any] = [prompt, genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")]
+        if video_bytes and len(video_bytes) <= 4_500_000:
+            contents.append(genai_types.Part.from_bytes(data=video_bytes, mime_type="video/webm"))
+
+        parsed = _generate_json_with_fallback(client, contents)
+        if not parsed:
+            return {"relevant": True, "reason": "gemini_timeout_fallback", "hazard_boxes": []}
+
+        if parsed.get("hazard_detected") is False:
+            return {
+                "relevant": False,
+                "reason": "Selected civic issue not detected. Point your camera directly at the road hazard.",
+                "hazard_boxes": [],
+            }
+
+        clean_boxes: list[dict[str, Any]] = []
+        raw_boxes = parsed.get("hazard_boxes")
+        if isinstance(raw_boxes, list):
+            for item in raw_boxes[:4]:
+                if not isinstance(item, dict):
+                    continue
+                box = item.get("box")
+                if not isinstance(box, (list, tuple)) or len(box) != 4:
+                    continue
+                try:
+                    ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) for v in box]
+                    conf = min(0.99, max(0.50, float(item.get("confidence", 0.89))))
+                except Exception:
+                    continue
+                if ymax > ymin and xmax > xmin:
+                    clean_boxes.append(
+                        {
+                            "box": [ymin, xmin, ymax, xmax],
+                            "label": str(item.get("label") or default_label)[:32],
+                            "confidence": round(conf, 2),
+                        }
+                    )
+
+        return {
+            "relevant": True,
+            "reason": str(parsed.get("reason") or "Civic hazard verified."),
+            "hazard_boxes": clean_boxes,
+        }
+    except Exception as exc:
+        logger.warning("Gemini relevance gate timeout/error fallback: %s", exc)
+        return {"relevant": True, "reason": "gemini_error_fallback", "hazard_boxes": []}
+
+
 def analyze_hazard_media(
     image_bytes: bytes,
     submitted_category: str,

@@ -392,35 +392,61 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
     });
   }, [tickets, safetyHazards, userPos, activeAlertRadius, nightRainSim, weather?.is_raining, destination, commuterSimActive, simPos]);
 
-  // Render Dashed-Red Blocked Route & Solid-Green Safe Alternative Detour on Leaflet Map
+  // Render Vibrant Rapido-Style Electric Blue Navigation Route & Safe Detour on Leaflet Map
   useEffect(() => {
     const layer = routeLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
     if (!routePlan || !destination) return;
 
+    const addRapidoPolyline = (coords, tooltipText) => {
+      if (!coords || coords.length < 2) return;
+      // Subtle outer glow/casing polyline (#93C5FD)
+      L.polyline(coords, {
+        color: '#93C5FD',
+        weight: 10,
+        opacity: 0.45,
+        lineCap: 'round',
+        lineJoin: 'round',
+      }).addTo(layer);
+      // Vibrant Rapido-style Electric Blue core polyline (#2563EB)
+      L.polyline(coords, {
+        color: '#2563EB',
+        weight: 6,
+        opacity: 0.9,
+        lineCap: 'round',
+        lineJoin: 'round',
+      })
+        .bindTooltip(tooltipText)
+        .addTo(layer);
+    };
+
     const hasHazard = routePlan.primaryHits && routePlan.primaryHits.length > 0;
     if (routePlan.primaryRoute?.coords?.length >= 2) {
-      L.polyline(routePlan.primaryRoute.coords, {
-        color: hasHazard ? '#DC2626' : '#2563EB',
-        weight: hasHazard ? 5 : 6,
-        opacity: hasHazard ? (followingDetour ? 0.45 : 0.9) : 0.9,
-        dashArray: hasHazard ? '10 8' : undefined,
-      })
-        .bindTooltip(hasHazard ? '⚠️ Blocked / Hazard on Route' : '✅ Clear Primary Route')
-        .addTo(layer);
+      if (hasHazard && routePlan.safeDetourRoute?.coords?.length >= 2) {
+        L.polyline(routePlan.primaryRoute.coords, {
+          color: '#EF4444',
+          weight: 4,
+          opacity: 0.55,
+          dashArray: '8 8',
+          lineCap: 'round',
+          lineJoin: 'round',
+        })
+          .bindTooltip('⚠️ Blocked / Hazard on Primary Route')
+          .addTo(layer);
+      } else {
+        addRapidoPolyline(
+          routePlan.primaryRoute.coords,
+          hasHazard ? '⚠️ Hazard on Route — Exercise Caution' : '✅ Active Rapido Blue Safe Route'
+        );
+      }
     }
 
     if (routePlan.safeDetourRoute?.coords?.length >= 2) {
-      L.polyline(routePlan.safeDetourRoute.coords, {
-        color: '#10B981',
-        weight: followingDetour ? 7 : 6,
-        opacity: 0.96,
-      })
-        .bindTooltip(
-          `✅ Safe Alternative Detour (+${routePlan.extraMeters}m / +${routePlan.extraMinutes} min)`
-        )
-        .addTo(layer);
+      addRapidoPolyline(
+        routePlan.safeDetourRoute.coords,
+        `✅ Safe Alternative Detour (+${routePlan.extraMeters}m / +${routePlan.extraMinutes} min)`
+      );
     }
 
     const destIcon = L.divIcon({
@@ -699,12 +725,12 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
     }
   };
 
-  const handleDeleteTicketMedia = async (ticket) => {
-    setMediaBusyId(ticket.id);
+  const upvoteNearbyHazard = async (hazardId) => {
+    setMediaBusyId(`vote_${hazardId}`);
     try {
-      const res = await apiRequest(`/api/tickets/${ticket.id}/media`, { method: 'DELETE' });
+      const res = await apiRequest(`/api/tickets/${hazardId}/vote`, { method: 'POST' });
       await refreshTickets();
-      onToast(res.message, 'success');
+      onToast(res.message || 'Hazard vote recorded!', 'success');
     } catch (err) {
       onToast(err.message, 'error');
     } finally {
@@ -713,11 +739,13 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
   };
 
   const handleDeleteFullTicket = async (ticket) => {
+    if (!window.confirm('Remove this completed ticket from your history?')) return;
     setMediaBusyId(ticket.id);
     try {
       const res = await apiRequest(`/api/tickets/${ticket.id}`, { method: 'DELETE' });
+      setTickets((prev) => prev.filter((item) => item.id !== ticket.id));
       await refreshTickets();
-      onToast(res.message, 'info');
+      onToast(res.message || 'Completed ticket removed from your history.', 'info');
     } catch (err) {
       onToast(err.message, 'error');
     } finally {
@@ -726,7 +754,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div className="min-h-screen flex flex-col bg-[#F0FDF4]">
       {showCamera && (
         <GeoCameraCapture
           mode="CITIZEN_REPORT"
@@ -851,22 +879,25 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
         </div>
       )}
 
-      {/* Citizen-Only Top Header */}
-      <header className="sticky top-0 z-40 bg-[#1E3A8A] text-white shadow-lg border-b border-blue-800">
+      {/* Citizen Portal Top Header — Warm Emerald & Sky Civic Theme */}
+      <header className="sticky top-0 z-40 bg-gradient-to-r from-[#059669] via-emerald-600 to-[#0284C7] text-white shadow-lg border-b border-emerald-400/40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-400 text-[#1E3A8A] flex items-center justify-center font-black text-lg">
-              CP
+            <div className="w-10 h-10 rounded-2xl bg-white text-[#059669] flex items-center justify-center font-black text-lg shadow">
+              🌱
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-lg font-extrabold">CivicPulse Radar — Citizen Portal</h1>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 text-[10px] font-bold">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg font-extrabold tracking-tight">CivicPulse Radar</h1>
+                <span className="px-2.5 py-0.5 rounded-full bg-white/20 border border-white/40 text-white text-[11px] font-extrabold">
+                  🌱 Citizen Civic Action Portal
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-sky-950/35 border border-sky-200/40 text-sky-100 text-[10px] font-bold">
                   Personal 1 km Shield
                 </span>
               </div>
-              <p className="text-xs text-blue-200">
-                Anonymous Identity: <strong className="text-amber-300">{user.anonymous_alias}</strong> • SHA-256 Chain: {chainValid ? 'VERIFIED' : 'CHECK'}
+              <p className="text-xs text-emerald-50">
+                Anonymous Identity: <strong className="text-amber-200">{user.anonymous_alias}</strong> • SHA-256 Chain: {chainValid ? 'VERIFIED' : 'CHECK'}
               </p>
             </div>
           </div>
@@ -875,21 +906,21 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
             <button
               type="button"
               onClick={detectLiveGps}
-              className="px-3 py-1.5 rounded-lg bg-blue-950/70 border border-blue-700 hover:bg-blue-900 text-xs font-bold"
+              className="px-3 py-1.5 rounded-xl bg-white/15 border border-white/30 hover:bg-white/25 text-xs font-bold"
             >
               📍 Use Live GPS
             </button>
             <button
               type="button"
               onClick={() => setUserPos({ lat: RR_NAGAR_LAT, lng: RR_NAGAR_LNG, label: 'RR Nagar Stage GPS' })}
-              className="px-3 py-1.5 rounded-lg bg-blue-950/70 border border-blue-700 hover:bg-blue-900 text-xs font-bold"
+              className="px-3 py-1.5 rounded-xl bg-white/15 border border-white/30 hover:bg-white/25 text-xs font-bold"
             >
               🎯 RR Nagar GPS
             </button>
             <button
               type="button"
               onClick={onSignOut}
-              className="px-3.5 py-1.5 rounded-lg bg-white text-[#1E3A8A] hover:bg-amber-300 text-xs font-extrabold shadow-sm"
+              className="px-3.5 py-1.5 rounded-xl bg-white text-[#059669] hover:bg-emerald-50 text-xs font-extrabold shadow-sm"
             >
               Sign Out
             </button>
@@ -931,8 +962,8 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
         )}
 
         {/* Personal 1 km Live Map + Safe Route & Detour Planner */}
-        <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 space-y-3">
+        <section className="bg-[#F8FAFC] rounded-[16px] border border-emerald-200/80 shadow-sm overflow-hidden">
+          <div className="px-5 py-3.5 bg-white border-b border-emerald-100 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-base font-extrabold text-slate-900">
@@ -950,7 +981,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                     setLiveWatchActive((v) => !v);
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
-                    liveWatchActive ? 'bg-[#1E3A8A] text-white border-blue-900' : 'bg-white text-slate-700 border-slate-300'
+                    liveWatchActive ? 'bg-[#0284C7] text-white border-sky-700' : 'bg-white text-slate-700 border-emerald-200'
                   }`}
                 >
                   📡 {liveWatchActive ? 'Live GPS Radar ON' : 'Live GPS Radar'}
@@ -959,7 +990,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                   type="button"
                   onClick={() => setNightRainSim((v) => !v)}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
-                    nightRainSim ? 'bg-amber-400 text-slate-950 border-amber-500' : 'bg-white text-slate-700 border-slate-300'
+                    nightRainSim ? 'bg-amber-400 text-slate-950 border-amber-500' : 'bg-white text-slate-700 border-emerald-200'
                   }`}
                 >
                   🌧️ {nightRainSim ? 'Night/Rain 300m ON' : 'Night/Rain 300m'}
@@ -968,7 +999,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                   type="button"
                   onClick={startApproachAndDetourDemo}
                   className={`px-3 py-1.5 rounded-xl text-xs font-extrabold ${
-                    commuterSimActive ? 'bg-red-600 text-white' : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    commuterSimActive ? 'bg-red-600 text-white' : 'bg-[#059669] hover:bg-emerald-700 text-white'
                   }`}
                 >
                   {commuterSimActive ? '⏹️ Stop Approach Simulation' : '🚘 Simulate 200m Approach & Detour'}
@@ -977,20 +1008,20 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
             </div>
 
             {/* Safe Route & Detour Planner Bar */}
-            <div className="bg-white rounded-xl border border-slate-200 p-3 space-y-2.5">
+            <div className="bg-[#F0FDF4]/60 rounded-2xl border border-emerald-200 p-3 space-y-2.5">
               <form onSubmit={handleSearchDestination} className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-extrabold text-[#1E3A8A]">🧭 Safe Route &amp; Detour Planner:</span>
+                <span className="text-xs font-extrabold text-[#059669]">🧭 Safe Route &amp; Detour Planner:</span>
                 <input
                   type="text"
                   value={destQuery}
                   onChange={(e) => setDestQuery(e.target.value)}
                   placeholder="Enter Bengaluru destination (or click anywhere on map)..."
-                  className="flex-1 min-w-[210px] rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
+                  className="flex-1 min-w-[210px] rounded-xl border border-emerald-200 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#0284C7]"
                 />
                 <button
                   type="submit"
                   disabled={routeLoading}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#1E3A8A] hover:bg-blue-900 text-white text-xs font-extrabold"
+                  className="px-3.5 py-1.5 rounded-xl bg-[#0284C7] hover:bg-sky-700 text-white text-xs font-extrabold shadow-sm"
                 >
                   {routeLoading ? 'Routing...' : '🔍 Find Safe Route'}
                 </button>
@@ -1082,20 +1113,68 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
 
           <div ref={mapRef} className="w-full h-[380px] z-10 bg-slate-100" />
 
-          <div className="p-3 bg-slate-50 border-t border-slate-200">
+          <div className="p-3 bg-slate-50 border-t border-slate-200 space-y-2.5">
             <MapSignboardLegend />
+
+            {safetyHazards.filter((h) => Number(h.distance_meters ?? 9999) <= 1000).length > 0 && (
+              <div className="rounded-xl bg-white border border-emerald-200 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold text-[#059669]">
+                    🗳️ Community Hazards Within 1 km — Confirm / Upvote to Escalate Priority
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-500">
+                    &gt;5 unique citizen votes triggers 🔴 Red Priority &amp; Zonal Freeze
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {safetyHazards
+                    .filter((h) => Number(h.distance_meters ?? 9999) <= 1000)
+                    .slice(0, 6)
+                    .map((h) => (
+                      <div
+                        key={h.id}
+                        className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs ${
+                          h.high_priority_red
+                            ? 'bg-rose-50 border-rose-400 text-rose-900'
+                            : 'bg-slate-50 border-slate-200 text-slate-800'
+                        }`}
+                      >
+                        <span className="font-mono-timer font-extrabold">Hazard #{h.id}</span>
+                        <span className="font-semibold">
+                          {h.category} • 📍 {h.area_name || h.ward_name} ({h.distance_meters}m)
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-white border border-slate-300 font-mono-timer text-[10px] font-extrabold">
+                          🗳️ {h.vote_count || 1} {(h.vote_count || 1) > 5 ? '🚩 RED' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={Boolean(h.has_voted) || mediaBusyId === `vote_${h.id}`}
+                          onClick={() => upvoteNearbyHazard(h.id)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold ${
+                            h.has_voted
+                              ? 'bg-emerald-100 text-emerald-800 cursor-default'
+                              : 'bg-[#0284C7] hover:bg-sky-700 text-white'
+                          }`}
+                        >
+                          {h.has_voted ? '✓ Confirmed' : '👍 Confirm / Upvote Hazard'}
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
         {/* Reporter Form + Personal Ticket Feed */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-7 space-y-5">
-            <form onSubmit={handleSubmit} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-              <div className="bg-gradient-to-r from-[#1E3A8A] to-blue-800 px-6 py-4 text-white flex items-center justify-between">
+            <form onSubmit={handleSubmit} className="bg-white rounded-[16px] border border-emerald-200/80 shadow-sm overflow-hidden">
+              <div className="bg-gradient-to-r from-[#059669] to-[#0284C7] px-6 py-4 text-white flex items-center justify-between">
                 <div>
                   <h3 className="text-base font-extrabold">📸 Report Live Civic Hazard</h3>
-                  <p className="text-xs text-blue-100">
-                    Strict Live Camera Only (Photo / 5–10s Video) • OpenCV PII Blurring • Anonymous {user.anonymous_alias}
+                  <p className="text-xs text-emerald-50">
+                    Strict Live Camera Only (Photo / 5–10s Video) • Zero-PII Blurring • Anonymous {user.anonymous_alias}
                   </p>
                 </div>
               </div>
@@ -1107,10 +1186,10 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                       key={opt.key}
                       type="button"
                       onClick={() => setCategory(opt.key)}
-                      className={`px-3.5 py-2.5 rounded-xl text-left transition-all ${
+                      className={`px-3.5 py-2.5 rounded-2xl text-left transition-all ${
                         category === opt.key
-                          ? 'border-2 border-[#1E3A8A] bg-blue-50 text-[#1E3A8A] font-extrabold'
-                          : 'border border-slate-200 bg-white text-slate-700 font-semibold'
+                          ? 'border-2 border-[#059669] bg-emerald-50 text-[#059669] font-extrabold shadow-sm'
+                          : 'border border-slate-200 bg-white text-slate-700 font-semibold hover:border-emerald-300'
                       }`}
                     >
                       <div className="text-xs">{opt.label}</div>
@@ -1129,14 +1208,14 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                   </div>
 
                   {!capture ? (
-                    <div className="border-2 border-dashed border-blue-300 bg-blue-50/40 rounded-xl p-5 text-center space-y-3">
+                    <div className="border-2 border-dashed border-emerald-300 bg-[#F0FDF4] rounded-2xl p-5 text-center space-y-3">
                       <p className="text-xs text-slate-600">
                         Issues single-use 120s cryptographic nonce + binary EXIF GPS + telemetry watermark.
                       </p>
                       <button
                         type="button"
                         onClick={() => setShowCamera(true)}
-                        className="px-5 py-2.5 rounded-xl bg-[#1E3A8A] hover:bg-blue-900 text-white text-xs font-extrabold shadow"
+                        className="px-5 py-2.5 rounded-2xl bg-[#0284C7] hover:bg-sky-700 text-white text-xs font-extrabold shadow"
                       >
                         📸 Launch Live Geo-Camera
                       </button>
@@ -1229,7 +1308,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-3 rounded-xl bg-[#1E3A8A] hover:bg-blue-900 text-white font-extrabold text-sm shadow-md"
+                  className="w-full py-3 rounded-2xl bg-[#059669] hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md transition-all"
                 >
                   {submitting ? 'Redacting PII & Analyzing 1 km Corridor...' : '🛡️ Submit Anonymous Geo-Verified Hazard'}
                 </button>
@@ -1237,7 +1316,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
             </form>
 
             {privacyReceipt && (
-              <div className="bg-white rounded-2xl border-2 border-emerald-400 p-4 space-y-2 text-xs">
+              <div className="bg-white rounded-[16px] border-2 border-emerald-400 p-4 space-y-2 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-extrabold text-emerald-800">
                     ✅ {privacyReceipt.ticket.ticket_code} SAFE COPY SENT TO AUTHORITY • Faces Blurred: {privacyReceipt.faces_blurred_count ?? 0} • Number Plates Blurred: {privacyReceipt.plates_blurred_count ?? 0}
@@ -1245,7 +1324,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                   <a
                     href={privacyReceipt.before_image_url}
                     download={`${privacyReceipt.ticket.ticket_code}_safe_copy.jpg`}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold"
+                    className="px-2.5 py-1 rounded-xl bg-[#059669] text-white font-bold"
                   >
                     ⬇️ Download Safe Copy
                   </a>
@@ -1256,13 +1335,13 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
           </div>
 
           {/* Citizen's Own Tickets Within 1 km */}
-          <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-            <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+          <div className="lg:col-span-5 bg-white rounded-[16px] border border-emerald-200/80 shadow-sm overflow-hidden">
+            <div className="px-5 py-4 bg-[#F8FAFC] border-b border-emerald-100 flex items-center justify-between">
               <div>
                 <h3 className="text-base font-bold text-slate-900">My Reported Tickets (≤ 1 km)</h3>
                 <p className="text-xs text-slate-500">Unresettable SLA clocks &amp; 72h Probation Veto</p>
               </div>
-              <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-[#1E3A8A] text-xs font-extrabold">
+              <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-[#059669] text-xs font-extrabold">
                 {tickets.length} Visible
               </span>
             </div>
@@ -1288,6 +1367,17 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                       <p className="text-xs text-slate-600">{t.description}</p>
 
                       <div className="flex flex-wrap gap-1 text-[10px] font-bold">
+                        <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-900">
+                          📍 {t.area_name || 'RR Nagar'}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800">
+                          🗳️ {t.vote_count ?? 1} Citizen Vote{(t.vote_count ?? 1) > 1 ? 's' : ''}
+                        </span>
+                        {t.high_priority_red && (
+                          <span className="px-2 py-0.5 rounded bg-red-600 text-white">
+                            🚩 RED PRIORITY ({t.vote_count} VOTES)
+                          </span>
+                        )}
                         {t.live_geo_exif_badge && (
                           <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
                             LIVE GEO-CAMERA &amp; EXIF VERIFIED
@@ -1344,7 +1434,7 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
 
                       <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px]">
                         <span className="text-slate-500">📍 {t.distance_meters}m away • Ward #{t.ward_number}</span>
-                        {t.status === 'SOLVED' ? (
+                        {t.status === 'SOLVED' || t.status === 'RESOLVED' ? (
                           <span className="text-emerald-700 font-bold">Closed {formatShortDate(t.resolved_at)}</span>
                         ) : t.status === 'PROVISIONAL_FIX' ? (
                           <span className="text-blue-700 font-bold">⏳ {t.probation_hours_remaining}h probation</span>
@@ -1359,46 +1449,33 @@ export default function CitizenPortalView({ user, onSignOut, onToast, onOpenAudi
                         <button
                           type="button"
                           onClick={() => onOpenAuditDrawer(t)}
-                          className="text-[11px] font-bold text-[#1E3A8A] hover:underline"
+                          className="text-[11px] font-bold text-[#0284C7] hover:underline"
                         >
                           🔍 1 km Risk &amp; SHA-256 Ledger
                         </button>
 
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {!['PROVISIONAL_FIX', 'SOLVED'].includes(t.status) && (
+                          {!['PROVISIONAL_FIX', 'SOLVED', 'RESOLVED'].includes(t.status) && (
                             <button
                               type="button"
                               disabled={mediaBusyId === t.id}
                               onClick={() => setReplaceTargetTicket(t)}
-                              className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-[#1E3A8A] border border-blue-200 text-[11px] font-bold"
+                              className="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-[#0284C7] border border-sky-200 text-[11px] font-bold"
                             >
                               🔄 Retake / Replace Live Capture
                             </button>
                           )}
 
-                          {['OPEN', 'ESCALATED'].includes(t.status) && (t.report_count ?? 1) === 1 && (
+                          {(t.status === 'SOLVED' || t.status === 'RESOLVED') && (
                             <button
                               type="button"
                               disabled={mediaBusyId === t.id}
                               onClick={() => handleDeleteFullTicket(t)}
-                              className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold"
+                              className="px-3 py-1 rounded-full bg-white hover:bg-rose-50 text-rose-600 border border-rose-300 text-[11px] font-extrabold transition-colors"
                             >
                               🗑️ Delete
                             </button>
                           )}
-
-                          {['PROVISIONAL_FIX', 'SOLVED'].includes(t.status) &&
-                            !t.media_purged &&
-                            (t.before_image_url || t.before_photo_url || t.after_media_url) && (
-                              <button
-                                type="button"
-                                disabled={mediaBusyId === t.id}
-                                onClick={() => handleDeleteTicketMedia(t)}
-                                className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold"
-                              >
-                                🗑️ Delete Solved Media (Privacy Purge)
-                              </button>
-                            )}
 
                           {t.status === 'PROVISIONAL_FIX' && (
                             <button

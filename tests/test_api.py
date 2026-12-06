@@ -467,6 +467,7 @@ def test_live_video_webm_redaction_and_range_playback(client: TestClient):
 
 def test_citizen_full_ticket_withdraw_and_delete(client: TestClient, tmp_path: Path):
     c_tok = client.post("/api/auth/login", json={"email": "citizen@civicpulse.in", "password": "demo123"}).json()["access_token"]
+    a_tok = client.post("/api/auth/login", json={"email": "officer@bescom.gov.in", "password": "demo123"}).json()["access_token"]
     lat, lng = 12.9295, 77.5230
     img = _make_exif_jpeg(lat, lng)
     nonce = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c_tok)).json()["capture_nonce"]
@@ -475,13 +476,13 @@ def test_citizen_full_ticket_withdraw_and_delete(client: TestClient, tmp_path: P
         headers=_auth_headers(c_tok),
         data={
             "category": "Roads",
-            "description": "Accidental duplicate report test.",
+            "description": "Resolved history delete lifecycle check.",
             "latitude": str(lat),
             "longitude": str(lng),
             "capture_mode": "LIVE_CAMERA",
             "capture_nonce": nonce,
         },
-        files={"media": ("accidental.jpg", img, "image/jpeg")},
+        files={"media": ("pending.jpg", img, "image/jpeg")},
     )
     assert created.status_code == 201
     t = created.json()["ticket"]
@@ -490,10 +491,42 @@ def test_citizen_full_ticket_withdraw_and_delete(client: TestClient, tmp_path: P
     uploads_dir = tmp_path / "uploads"
     assert (uploads_dir / fname).exists()
 
-    # Delete entire accidental ticket
+    # Delete MUST be blocked with 403 while ticket is OPEN
+    blocked_open = client.delete(f"/api/tickets/{tid}", headers=_auth_headers(c_tok))
+    assert blocked_open.status_code == 403
+    assert "Cannot delete a pending or provisional ticket before final completion." in blocked_open.json()["detail"]
+
+    # Advance to PROVISIONAL_FIX -> delete STILL blocked with 403
+    assert client.post(f"/api/tickets/{tid}/confirm-ppe", headers=_auth_headers(a_tok)).status_code == 200
+    assert client.post(f"/api/tickets/{tid}/start-work", headers=_auth_headers(a_tok)).status_code == 200
+    off_nonce = client.get("/api/capture-session?role=OFFICER", headers=_auth_headers(a_tok)).json()["capture_nonce"]
+    res_fix = client.post(
+        f"/api/tickets/{tid}/resolve",
+        headers=_auth_headers(a_tok),
+        data={
+            "latitude": str(lat),
+            "longitude": str(lng),
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": off_nonce,
+            "resolution_note": "Patch fixed cleanly.",
+        },
+        files={"media": ("fixed.jpg", img, "image/jpeg")},
+    )
+    assert res_fix.status_code == 200
+    assert res_fix.json()["ticket"]["status"] == "PROVISIONAL_FIX"
+
+    blocked_prov = client.delete(f"/api/tickets/{tid}", headers=_auth_headers(c_tok))
+    assert blocked_prov.status_code == 403
+
+    # Finalize to SOLVED -> Citizen delete succeeds cleanly
+    fin_res = client.post(f"/api/tickets/{tid}/finalize", headers=_auth_headers(a_tok), json={"purge_media": False})
+    assert fin_res.status_code == 200
+    assert fin_res.json()["ticket"]["status"] == "SOLVED"
+
     del_res = client.delete(f"/api/tickets/{tid}", headers=_auth_headers(c_tok))
     assert del_res.status_code == 200
-    assert del_res.json()["deleted_ticket_id"] == tid
+    assert del_res.json()["status"] == "deleted"
+    assert del_res.json()["ticket_id"] == tid
     assert not (uploads_dir / fname).exists()
     assert client.get(f"/api/tickets/{tid}", headers=_auth_headers(c_tok)).status_code == 404
 
@@ -534,7 +567,20 @@ def test_anonymized_safety_hazards_feed(client: TestClient):
     hazards = data["hazards"]
     assert len(hazards) == 1
 
-    allowed_keys = {"id", "category", "severity", "status", "lat", "lng", "ward_name", "distance_meters"}
+    allowed_keys = {
+        "id",
+        "category",
+        "severity",
+        "status",
+        "lat",
+        "lng",
+        "ward_name",
+        "area_name",
+        "vote_count",
+        "high_priority_red",
+        "has_voted",
+        "distance_meters",
+    }
     for h in hazards:
         assert set(h.keys()) == allowed_keys
         assert h["status"] in {"OPEN", "UNDER_CONSTRUCTION", "ESCALATED"}
@@ -546,3 +592,322 @@ def test_anonymized_safety_hazards_feed(client: TestClient):
     assert "Ananya Rao" not in dumped
     assert "before_image_url" not in dumped
     assert "CP-10" not in dumped
+
+
+def test_privacy_shield_sharp_hazard_boxes_and_relevance_gate(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    from io import BytesIO
+    import cv2
+    import numpy as np
+    from PIL import Image
+    from backend.privacy_shield import redact_image_pii_and_strip_metadata
+
+    # 1. Verify sharp hazard preservation + #EF4444 red bounding box + label + PII Gaussian blur
+    arr = np.full((360, 480, 3), 210, dtype=np.uint8)
+    # Sharp high-frequency pothole texture inside hazard box [ymin=500, xmin=200, ymax=850, xmax=600]
+    # -> pixels y=[180..306], x=[96..288]
+    for y in range(200, 290):
+        for x in range(110, 270):
+            arr[y, x] = (20, 20, 20) if ((x + y) % 4 < 2) else (230, 230, 230)
+    # Bystander face pattern at top [ymin=50, xmin=50, ymax=280, xmax=250] -> pixels y=[18..101], x=[24..120]
+    for y in range(25, 95):
+        for x in range(30, 110):
+            arr[y, x] = (0, 0, 0) if ((x // 3 + y // 3) % 2 == 0) else (255, 255, 255)
+
+    buf = BytesIO()
+    Image.fromarray(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)).save(buf, format="JPEG", quality=95)
+    out_bytes, stats = redact_image_pii_and_strip_metadata(
+        buf.getvalue(),
+        verified_lat=12.9255,
+        verified_lng=77.5186,
+        gemini_boxes={"faces": [[50, 50, 280, 250]], "plates": []},
+        hazard_boxes=[{"box": [500, 200, 850, 600], "label": "Pothole", "confidence": 0.91}],
+    )
+    assert stats["faces_blurred_count"] >= 1
+    out_bgr = cv2.imdecode(np.frombuffer(out_bytes, np.uint8), cv2.IMREAD_COLOR)
+    # Bystander face ROI is heavily Gaussian-blurred (low spatial gradient)
+    face_diff = float(np.mean(np.abs(np.diff(out_bgr[35:85, 40:100].astype(float), axis=1))))
+    assert face_diff < 8.0
+    # Selected hazard region stays crisp and sharp
+    hazard_diff = float(np.mean(np.abs(np.diff(out_bgr[210:280, 120:260].astype(float), axis=1))))
+    assert hazard_diff > 20.0
+    # Crisp #EF4444 (BGR 68,68,239) border present on top edge of hazard box (y=180, x=150)
+    b, g, r = out_bgr[180, 150]
+    assert int(r) > 190 and int(b) < 110 and int(g) < 110
+
+    # 2. Verify Strict Relevance Gate blocks irrelevant indoor/screen captures with exact 400 error
+    c_tok = client.post("/api/auth/login", json={"email": "citizen@civicpulse.in", "password": "demo123"}).json()["access_token"]
+    nonce = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c_tok)).json()["capture_nonce"]
+    monkeypatch.setattr(
+        "backend.main.verify_hazard_relevance_and_boxes",
+        lambda *args, **kwargs: {
+            "relevant": False,
+            "reason": "Selected civic issue not detected. Point your camera directly at the road hazard.",
+            "hazard_boxes": [],
+        },
+    )
+    blocked = client.post(
+        "/api/tickets",
+        headers=_auth_headers(c_tok),
+        data={
+            "category": "Roads",
+            "description": "Indoor test shot",
+            "latitude": "12.9255",
+            "longitude": "77.5186",
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": nonce,
+        },
+        files={"media": ("indoor.jpg", _make_exif_jpeg(12.9255, 77.5186), "image/jpeg")},
+    )
+    assert blocked.status_code == 400
+    assert "Selected civic issue not detected. Point your camera directly at the road hazard." in blocked.json()["detail"]
+
+
+def test_duplicate_30m_merges_into_single_ticket_with_evidence_photos_and_escalates(client: TestClient):
+    c1_tok = client.post("/api/auth/login", json={"email": "citizen@civicpulse.in", "password": "demo123"}).json()["access_token"]
+    c2_tok = client.post("/api/auth/login", json={"email": "citizen2@civicpulse.in", "password": "demo123"}).json()["access_token"]
+    a_tok = client.post("/api/auth/login", json={"email": "officer@bescom.gov.in", "password": "demo123"}).json()["access_token"]
+
+    lat1, lng1 = 12.92550, 77.51860
+    lat2, lng2 = 12.92560, 77.51860  # ~11m north, same category "Roads"
+
+    n1 = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c1_tok)).json()["capture_nonce"]
+    r1 = client.post(
+        "/api/tickets",
+        headers=_auth_headers(c1_tok),
+        data={
+            "category": "Roads",
+            "description": "Deep crater on RR Nagar main road.",
+            "latitude": str(lat1),
+            "longitude": str(lng1),
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": n1,
+        },
+        files={"media": ("c1.jpg", _make_exif_jpeg(lat1, lng1), "image/jpeg")},
+    )
+    assert r1.status_code == 201
+    b1 = r1.json()
+    assert b1["deduplicated"] is False
+    assert b1["ticket"]["report_count"] == 1
+    assert len(b1["ticket"]["evidence_photos"]) == 1
+
+    n2 = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c2_tok)).json()["capture_nonce"]
+    r2 = client.post(
+        "/api/tickets",
+        headers=_auth_headers(c2_tok),
+        data={
+            "category": "Roads",
+            "description": "Same pothole almost caused scooter fall.",
+            "latitude": str(lat2),
+            "longitude": str(lng2),
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": n2,
+        },
+        files={"media": ("c2.jpg", _make_exif_jpeg(lat2, lng2), "image/jpeg")},
+    )
+    assert r2.status_code == 201
+    b2 = r2.json()
+    assert b2["deduplicated"] is True
+    assert b2["ticket"]["ticket_code"] == b1["ticket"]["ticket_code"]
+    assert b2["ticket"]["report_count"] == 2
+    assert b2["ticket"]["urgency"] == "Critical"
+    assert len(b2["ticket"]["evidence_photos"]) == 2
+    assert b1["before_image_url"] in b2["ticket"]["evidence_photos"]
+    assert b2["before_image_url"] in b2["ticket"]["evidence_photos"]
+
+    # Authority Command sees ONE single unified master ticket card with both evidence photos
+    auth_list = client.get("/api/tickets", headers=_auth_headers(a_tok)).json()["tickets"]
+    matching = [t for t in auth_list if t["ticket_code"] == b1["ticket"]["ticket_code"]]
+    assert len(auth_list) == 1
+    assert len(matching) == 1
+    assert matching[0]["report_count"] == 2
+    assert len(matching[0]["evidence_photos"]) == 2
+
+
+def test_two_step_otp_signup_send_verify_and_register(client: TestClient, monkeypatch):
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    email = "new.citizen@gmail.com"
+
+    send_res = client.post(
+        "/api/auth/send-otp",
+        json={"email": email, "full_name": "Kiran Gowda", "role": "CITIZEN"},
+    )
+    assert send_res.status_code == 200
+    send_body = send_res.json()
+    assert send_body["sent"] is True
+    otp = send_body["dev_otp_hint"]
+    assert len(otp) == 6 and otp.isdigit()
+
+    bad_verify = client.post("/api/auth/verify-otp", json={"email": email, "otp": "000000" if otp != "000000" else "111111"})
+    assert bad_verify.status_code == 400
+
+    ok_verify = client.post("/api/auth/verify-otp", json={"email": email, "otp": otp})
+    assert ok_verify.status_code == 200
+    v_body = ok_verify.json()
+    assert v_body["verified"] is True
+    ver_token = v_body["otp_verification_token"]
+
+    reg_res = client.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Kiran Gowda",
+            "email": email,
+            "password": "myStrongPassword99",
+            "role": "CITIZEN",
+            "gba_corporation": "Bengaluru West City Corporation",
+            "otp_verification_token": ver_token,
+        },
+    )
+    assert reg_res.status_code == 201
+    assert reg_res.json()["access_token"]
+
+    login_res = client.post("/api/auth/login", json={"email": email, "password": "myStrongPassword99"})
+    assert login_res.status_code == 200
+    assert login_res.json()["anonymous_alias"].startswith("Citizen #")
+
+
+def test_spatial_merge_area_voting_poll_and_red_flag_over_5_votes(client: TestClient):
+    c1_login = client.post("/api/auth/login", json={"email": "citizen@civicpulse.in", "password": "demo123"}).json()
+    c2_login = client.post("/api/auth/login", json={"email": "citizen2@civicpulse.in", "password": "demo123"}).json()
+    a_tok = client.post("/api/auth/login", json={"email": "commissioner@gba.gov.in", "password": "demo123"}).json()["access_token"]
+
+    lat, lng = 12.92550, 77.51860
+    n1 = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c1_login["access_token"])).json()["capture_nonce"]
+    r1 = client.post(
+        "/api/tickets",
+        headers=_auth_headers(c1_login["access_token"]),
+        data={
+            "category": "Roads",
+            "description": "RR Nagar junction pothole cluster #1.",
+            "latitude": str(lat),
+            "longitude": str(lng),
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": n1,
+        },
+        files={"media": ("r1.jpg", _make_exif_jpeg(lat, lng), "image/jpeg")},
+    )
+    assert r1.status_code == 201
+    t1 = r1.json()["ticket"]
+    tid = t1["id"]
+    assert t1["area_name"] == "RR Nagar"
+    assert t1["vote_count"] == 1
+    assert t1["high_priority_red"] is False
+
+    # Citizen 2 reports same category within 30m -> merges cleanly with both Citizen IDs in voting poll
+    n2 = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c2_login["access_token"])).json()["capture_nonce"]
+    r2 = client.post(
+        "/api/tickets",
+        headers=_auth_headers(c2_login["access_token"]),
+        data={
+            "category": "Roads",
+            "description": "Same RR Nagar pothole cluster #2.",
+            "latitude": str(lat + 0.0001),
+            "longitude": str(lng),
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": n2,
+        },
+        files={"media": ("r2.jpg", _make_exif_jpeg(lat + 0.0001, lng), "image/jpeg")},
+    )
+    assert r2.status_code == 201
+    b2 = r2.json()
+    assert b2["merged"] is True
+    assert b2["ticket"]["id"] == tid
+    assert b2["ticket"]["area_name"] == "RR Nagar"
+    assert b2["ticket"]["vote_count"] == 2
+    voter_aliases = {v["citizen_id"] for v in b2["ticket"]["voter_ids"]}
+    assert {c1_login["anonymous_alias"], c2_login["anonymous_alias"]}.issubset(voter_aliases)
+
+    # Register 4 more unique citizens and upvote via /vote -> vote_count reaches 6 (> 5) -> Red Priority & Tier 3 Freeze
+    for idx in range(3, 7):
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "full_name": f"Voter Citizen {idx}",
+                "email": f"voter{idx}@civicpulse.in",
+                "password": "pass1234",
+                "role": "CITIZEN",
+                "gba_corporation": "Bengaluru West City Corporation",
+            },
+        ).json()
+        v_res = client.post(f"/api/tickets/{tid}/vote", headers=_auth_headers(reg["access_token"]))
+        assert v_res.status_code == 200
+
+    # Duplicate vote by same citizen blocked
+    dup_vote = client.post(f"/api/tickets/{tid}/vote", headers=_auth_headers(c2_login["access_token"]))
+    assert dup_vote.status_code == 400
+
+    auth_tickets = client.get("/api/tickets", headers=_auth_headers(a_tok)).json()["tickets"]
+    assert len(auth_tickets) == 1
+    master = auth_tickets[0]
+    assert master["area_name"] == "RR Nagar"
+    assert master["vote_count"] == 6
+    assert master["high_priority_red"] is True
+    assert master["escalation_level"] >= 3
+    assert master["payment_frozen"] is True
+    assert len(master["voter_ids"]) == 6
+
+
+def test_four_tier_escalation_simulate_and_rbac_tier_guards(client: TestClient):
+    c_tok = client.post("/api/auth/login", json={"email": "citizen@civicpulse.in", "password": "demo123"}).json()["access_token"]
+    t1_login = client.post("/api/auth/login", json={"email": "je.rrnagar@gba.gov.in", "password": "demo123"}).json()
+    t2_login = client.post("/api/auth/login", json={"email": "aee.west@gba.gov.in", "password": "demo123"}).json()
+    t3_login = client.post("/api/auth/login", json={"email": "jc.west@gba.gov.in", "password": "demo123"}).json()
+    t4_login = client.post("/api/auth/login", json={"email": "commissioner@gba.gov.in", "password": "demo123"}).json()
+
+    assert t1_login["authority_tier"] == 1
+    assert t2_login["authority_tier"] == 2
+    assert t3_login["authority_tier"] == 3
+    assert t4_login["authority_tier"] == 4
+
+    lat, lng = 12.9255, 77.5186
+    nonce = client.get("/api/capture-session?role=CITIZEN", headers=_auth_headers(c_tok)).json()["capture_nonce"]
+    res = client.post(
+        "/api/tickets",
+        headers=_auth_headers(c_tok),
+        data={
+            "category": "Roads",
+            "description": "RR Nagar storm drain & road sinkage.",
+            "latitude": str(lat),
+            "longitude": str(lng),
+            "capture_mode": "LIVE_CAMERA",
+            "capture_nonce": nonce,
+        },
+        files={"media": ("esc.jpg", _make_exif_jpeg(lat, lng), "image/jpeg")},
+    )
+    assert res.status_code == 201
+    tid = res.json()["ticket"]["id"]
+    assert res.json()["ticket"]["escalation_level"] == 1
+
+    # RBAC: Authority blocked from Citizen report; Citizen blocked from Authority tier actions
+    assert client.post(f"/api/tickets/{tid}/simulate-escalation", headers=_auth_headers(c_tok)).status_code == 403
+    assert client.post(f"/api/tickets/{tid}/vote", headers=_auth_headers(t1_login["access_token"])).status_code == 403
+
+    # RBAC tier guards
+    assert client.post(f"/api/tickets/{tid}/aee-warning", headers=_auth_headers(t1_login["access_token"])).status_code == 403
+    assert client.post(f"/api/tickets/{tid}/zonal-show-cause", headers=_auth_headers(t2_login["access_token"])).status_code == 403
+    assert client.post(f"/api/tickets/{tid}/blacklist-contractor", headers=_auth_headers(t3_login["access_token"])).status_code == 403
+
+    # Fast-forward Tier 1 -> Tier 2 -> Tier 3
+    e2 = client.post(f"/api/tickets/{tid}/simulate-escalation", headers=_auth_headers(t1_login["access_token"]))
+    assert e2.status_code == 200
+    assert e2.json()["ticket"]["escalation_level"] == 2
+
+    e3 = client.post(f"/api/tickets/{tid}/simulate-escalation", headers=_auth_headers(t2_login["access_token"]))
+    assert e3.status_code == 200
+    assert e3.json()["ticket"]["escalation_level"] == 3
+    assert e3.json()["ticket"]["payment_frozen"] is True
+    assert e3.json()["ticket"]["status"] == "ESCALATED"
+
+    # Tier 2..4 privileged actions succeed when officer meets tier requirement
+    assert client.post(f"/api/tickets/{tid}/aee-warning", headers=_auth_headers(t2_login["access_token"])).status_code == 200
+    assert client.post(f"/api/tickets/{tid}/zonal-show-cause", headers=_auth_headers(t3_login["access_token"])).status_code == 200
+    blk = client.post(f"/api/tickets/{tid}/blacklist-contractor", headers=_auth_headers(t4_login["access_token"]))
+    assert blk.status_code == 200
+    assert blk.json()["ticket"]["contractor_blacklist_flagged"] is True
+
+    # Verify SHA-256 audit chain remains valid and recorded escalation events
+    audit = client.get(f"/api/audit-logs?ticket_id={tid}", headers=_auth_headers(t4_login["access_token"])).json()
+    assert audit["chain_valid"] is True
+    ev_types = {a["event_type"] for a in audit["audit_logs"]}
+    assert "STAGE_ESCALATED_TIER_2" in ev_types
+    assert "STAGE_ESCALATED_TIER_3" in ev_types
+    assert "TIER4_CHIEF_COMMISSIONER_BLACKLIST_FLAG" in ev_types

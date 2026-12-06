@@ -223,3 +223,28 @@ def resolve_jurisdiction(lat: float, lng: float, category: str = "Roads") -> dic
         "ro_division": None,
         **dept,
     }
+
+
+def resolve_area_name(lat: float, lng: float, ward_name: Optional[str] = None) -> str:
+    """Resolve user-friendly Bengaluru area tag (e.g., RR Nagar, Kengeri, Banashankari) from coords & ward."""
+    try:
+        flat, flng = float(lat), float(lng)
+    except Exception:
+        flat, flng = 12.9255, 77.5186
+
+    # RR Nagar / Ideal Homes / GAT stage anchor radius (~2.5 km)
+    if abs(flat - 12.9255) <= 0.025 and abs(flng - 77.5186) <= 0.025:
+        return "RR Nagar"
+    if abs(flat - 12.9784) <= 0.02 and abs(flng - 77.6408) <= 0.02:
+        return "Indiranagar"
+    if abs(flat - 12.9081) <= 0.025 and abs(flng - 77.4847) <= 0.025:
+        return "Kengeri"
+
+    w = (ward_name or "").strip()
+    wl = w.lower()
+    if any(k in wl for k in ("rajarajeshwari", "rr nagar", "ideal homes", "gattigere")):
+        return "RR Nagar"
+    for known in ("Kengeri", "Uttarahalli", "Banashankari", "Indiranagar", "Jayanagar", "Koramangala", "Yelahanka", "Whitefield", "Malleshwaram", "Hebbal"):
+        if known.lower() in wl:
+            return known
+    return w if w and w not in ("Bengaluru Ward", "GBA Corporation Boundary") else "RR Nagar"

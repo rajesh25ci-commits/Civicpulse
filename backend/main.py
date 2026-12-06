@@ -15,6 +15,7 @@ from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,6 +35,7 @@ from backend.ai_engine import (
     fetch_live_weather,
     fetch_nominatim_context,
     verify_closure_landmarks,
+    verify_hazard_relevance_and_boxes,
 )
 from backend.database import (
     append_audit_log,
@@ -46,13 +48,14 @@ from backend.database import (
     verify_audit_chain,
     verify_password,
 )
-from backend.geo_router import CORPS_GEOJSON_PATH, WARDS_GEOJSON_PATH, resolve_jurisdiction
-from backend.privacy_redactor import (
-    ensure_yunet_detector,
-    re_redact_existing_uploads,
+from backend.geo_router import CORPS_GEOJSON_PATH, WARDS_GEOJSON_PATH, resolve_area_name, resolve_jurisdiction
+from backend.privacy_shield import (
+    ensure_privacy_models,
+    extract_video_keyframe_jpeg,
     redact_image_pii_and_strip_metadata,
     redact_video_in_temp_and_extract_frame,
 )
+from backend.privacy_redactor import re_redact_existing_uploads
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("civicpulse.main")
@@ -117,6 +120,7 @@ def create_access_token(user_row: dict[str, Any]) -> str:
     payload = {
         "sub": user_row["id"],
         "role": user_row["role"],
+        "authority_tier": int(user_row.get("authority_tier") or 0),
         "anonymous_alias": user_row["anonymous_alias"],
         "department": user_row.get("department"),
         "gba_corporation": user_row.get("gba_corporation"),
@@ -158,7 +162,7 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> dic
     user_id = claims.get("sub")
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT id, role, anonymous_alias, department, gba_corporation FROM users WHERE id = ?",
+            "SELECT id, role, authority_tier, anonymous_alias, department, gba_corporation FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
     if not row:
@@ -168,14 +172,30 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> dic
 
 def require_citizen(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     if current_user["role"] != "CITIZEN":
-        raise HTTPException(status_code=403, detail="Citizen role required for this action.")
+        raise HTTPException(
+            status_code=403,
+            detail="Citizen role required. Authority accounts cannot submit citizen hazard reports.",
+        )
     return current_user
 
 
 def require_authority(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     if current_user["role"] != "AUTHORITY":
-        raise HTTPException(status_code=403, detail="Department Authority role required. Access denied.")
+        raise HTTPException(status_code=403, detail="Citizen accounts cannot access Authority Command.")
     return current_user
+
+
+def require_authority_tier(min_tier: int):
+    def _checker(current_user: dict[str, Any] = Depends(require_authority)) -> dict[str, Any]:
+        tier = int(current_user.get("authority_tier") or 0)
+        if tier < min_tier:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Tier {min_tier}+ Authority clearance required (your account is Tier {tier}).",
+            )
+        return current_user
+
+    return _checker
 
 
 def haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -299,10 +319,52 @@ def _enrich_ticket(row, strip_owner_id: bool = True) -> dict[str, Any]:
         item["before_photo_url"] = ""
         item["media_url"] = ""
         item["after_media_url"] = ""
+        item["evidence_photos"] = []
+        item["corroborating_media"] = []
     else:
         before_url = item.get("before_image_url") or item.get("before_photo_url") or item.get("media_url") or ""
         item["before_image_url"] = before_url
         item["before_photo_url"] = before_url
+        try:
+            parsed_ev = json.loads(item.get("evidence_photos") or "[]")
+            ev_list = [str(u) for u in parsed_ev if u] if isinstance(parsed_ev, list) else []
+        except Exception:
+            ev_list = []
+        if not ev_list and before_url:
+            ev_list = [before_url]
+        item["evidence_photos"] = ev_list
+
+        try:
+            parsed_corr = json.loads(item.get("corroborating_media_json") or "[]")
+            corr_list = parsed_corr if isinstance(parsed_corr, list) else []
+        except Exception:
+            corr_list = []
+        if not corr_list and ev_list:
+            corr_list = list(ev_list)
+        item["corroborating_media"] = corr_list
+
+    try:
+        voters = json.loads(item.get("voter_ids_json") or "[]")
+        if not isinstance(voters, list):
+            voters = []
+    except Exception:
+        voters = []
+    if not voters and item.get("reporter_alias"):
+        voters = [{"citizen_id": item["reporter_alias"], "voted_at": item.get("created_at") or ""}]
+    item["voter_ids"] = voters
+    item["vote_count"] = max(int(item.get("vote_count") or 1), len(voters))
+    item["high_priority_red"] = bool(item["vote_count"] > 5)
+    item["area_name"] = item.get("area_name") or resolve_area_name(
+        item.get("latitude", 12.9255),
+        item.get("longitude", 77.5186),
+        item.get("ward_name"),
+    )
+    item["escalation_level"] = int(item.get("escalation_level") or 1)
+    item["escalation_reason"] = item.get("escalation_reason") or ""
+    item["payment_frozen"] = bool(item.get("payment_frozen") or item["escalation_level"] >= 3)
+    item["aee_warning_issued"] = bool(item.get("aee_warning_issued", 0))
+    item["zonal_show_cause_issued"] = bool(item.get("zonal_show_cause_issued", 0))
+    item["contractor_blacklist_flagged"] = bool(item.get("contractor_blacklist_flagged", 0))
 
     try:
         item["ppe_required_items"] = json.loads(item.get("ppe_required_items") or "[]")
@@ -416,8 +478,21 @@ class AuthRegisterPayload(BaseModel):
     email: str = Field(..., min_length=5, max_length=120)
     password: str = Field(..., min_length=4, max_length=100)
     role: Literal["CITIZEN", "AUTHORITY"]
+    authority_tier: int = Field(default=1, ge=0, le=4)
     department: Optional[str] = Field(default=None, max_length=80)
     gba_corporation: str = Field(default="Bengaluru West City Corporation", max_length=80)
+    otp_verification_token: Optional[str] = Field(default=None, max_length=120)
+
+
+class AuthSendOtpPayload(BaseModel):
+    email: str = Field(..., min_length=5, max_length=120)
+    full_name: str = Field(default="", max_length=100)
+    role: Literal["CITIZEN", "AUTHORITY"] = "CITIZEN"
+
+
+class AuthVerifyOtpPayload(BaseModel):
+    email: str = Field(..., min_length=5, max_length=120)
+    otp: str = Field(..., min_length=6, max_length=6)
 
 
 class AuthLoginPayload(BaseModel):
@@ -441,6 +516,13 @@ def _delete_ticket_media_files(ticket_row: Any) -> list[str]:
         ticket_row["media_url"] if "media_url" in ticket_row.keys() else "",
         ticket_row["after_media_url"] if "after_media_url" in ticket_row.keys() else "",
     ]
+    if "evidence_photos" in ticket_row.keys() and ticket_row["evidence_photos"]:
+        try:
+            ev_urls = json.loads(ticket_row["evidence_photos"] or "[]")
+            if isinstance(ev_urls, list):
+                urls.extend([str(u) for u in ev_urls if u])
+        except Exception:
+            pass
     names: list[str] = []
     for url in urls:
         if not url:
@@ -473,7 +555,7 @@ def _delete_ticket_media_files(ticket_row: Any) -> list[str]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    ensure_yunet_detector()
+    ensure_privacy_models()
     try:
         re_redact_existing_uploads(
             uploads_dir=get_uploads_dir(),
@@ -507,6 +589,142 @@ def health_check():
     return {"status": "ok", "service": "CivicPulse Radar"}
 
 
+def _hash_otp(email_norm: str, otp: str) -> str:
+    return hashlib.sha256(f"{_AUTH_SECRET}:{email_norm}:{otp}".encode("utf-8")).hexdigest()
+
+
+@app.post("/api/auth/send-otp")
+async def send_signup_otp(payload: AuthSendOtpPayload):
+    email_norm = payload.email.strip().lower()
+    if "@" not in email_norm or "." not in email_norm.split("@", 1)[-1]:
+        raise HTTPException(status_code=400, detail="Enter a valid Gmail / email address.")
+
+    with get_connection() as conn:
+        if conn.execute("SELECT id FROM users WHERE email = ?", (email_norm,)).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Please switch to Sign In.",
+            )
+
+        otp = f"{secrets.randbelow(900000) + 100000}"
+        now = _utc_now()
+        expires_at = now + timedelta(minutes=5)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO email_otps (
+                email, otp_hash, full_name, role, verified, verification_token, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, 0, '', ?, ?)
+            """,
+            (
+                email_norm,
+                _hash_otp(email_norm, otp),
+                payload.full_name.strip(),
+                payload.role,
+                _iso(expires_at),
+                _iso(now),
+            ),
+        )
+
+    brevo_key = (os.environ.get("BREVO_API_KEY") or "").strip()
+    sender_email = (os.environ.get("BREVO_SENDER_EMAIL") or "noreply@civicpulse.in").strip()
+    if not brevo_key:
+        logger.info("DEV MODE OTP for %s (valid 5 min): %s", email_norm, otp)
+        return {
+            "sent": True,
+            "via": "dev_console",
+            "expires_in_seconds": 300,
+            "dev_otp_hint": otp,
+            "message": f"Dev OTP logged to server console for {email_norm} (BREVO_API_KEY unset).",
+        }
+
+    brevo_body = {
+        "sender": {"name": "CivicPulse Radar", "email": sender_email},
+        "to": [{"email": email_norm}],
+        "subject": "CivicPulse Radar — Your 6-Digit Verification OTP",
+        "htmlContent": (
+            "<div style='font-family:Inter,Arial,sans-serif;max-width:480px;margin:auto;padding:24px;"
+            "border:1px solid #e2e8f0;border-radius:14px;background:#f8fafc;'>"
+            "<h2 style='color:#059669;margin-top:0;'>CivicPulse Radar Verification</h2>"
+            "<p style='color:#334155;font-size:14px;'>Use this 6-digit OTP to verify your email and create your password:</p>"
+            f"<div style='font-size:28px;font-weight:800;letter-spacing:6px;color:#0f172a;background:#fff;"
+            f"padding:14px 20px;border-radius:10px;border:1px solid #cbd5e1;text-align:center;'>{otp}</div>"
+            "<p style='color:#64748b;font-size:12px;margin-top:16px;'>Expires in 5 minutes. Never share this code.</p>"
+            "</div>"
+        ),
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={
+                    "api-key": brevo_key,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json=brevo_body,
+            )
+        if resp.status_code in (200, 201, 202):
+            return {
+                "sent": True,
+                "via": "brevo",
+                "expires_in_seconds": 300,
+                "message": f"6-digit verification OTP sent to {email_norm} via Brevo.",
+            }
+        logger.warning("Brevo API returned %s: %s", resp.status_code, resp.text[:300])
+        # Safe fallback so local verification never hangs if sender isn't verified or quota limited
+        logger.info("FALLBACK OTP for %s (valid 5 min): %s", email_norm, otp)
+        return {
+            "sent": True,
+            "via": "dev_fallback",
+            "expires_in_seconds": 300,
+            "dev_otp_hint": otp,
+            "message": f"Brevo status {resp.status_code} — dev fallback OTP issued for {email_norm}.",
+        }
+    except Exception as exc:
+        logger.warning("Brevo API request failed (%s); logging dev OTP fallback for %s: %s", exc, email_norm, otp)
+        return {
+            "sent": True,
+            "via": "dev_fallback",
+            "expires_in_seconds": 300,
+            "dev_otp_hint": otp,
+            "message": f"Network fallback OTP issued for {email_norm}.",
+        }
+
+
+@app.post("/api/auth/verify-otp")
+def verify_signup_otp(payload: AuthVerifyOtpPayload):
+    email_norm = payload.email.strip().lower()
+    otp_clean = payload.otp.strip()
+    if len(otp_clean) != 6 or not otp_clean.isdigit():
+        raise HTTPException(status_code=400, detail="Enter the 6-digit numeric OTP.")
+
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM email_otps WHERE email = ?", (email_norm,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="No active OTP request found for this email.")
+
+        exp = _parse_iso(row["expires_at"])
+        if exp is not None and exp < _utc_now():
+            raise HTTPException(status_code=400, detail="OTP has expired. Request a new 6-digit OTP.")
+
+        if not hmac.compare_digest(row["otp_hash"], _hash_otp(email_norm, otp_clean)):
+            raise HTTPException(status_code=400, detail="Incorrect 6-digit OTP. Please try again.")
+
+        ver_token = secrets.token_urlsafe(24)
+        conn.execute(
+            "UPDATE email_otps SET verified = 1, verification_token = ? WHERE email = ?",
+            (ver_token, email_norm),
+        )
+
+    return {
+        "verified": True,
+        "email": email_norm,
+        "otp_verification_token": ver_token,
+        "message": "Email verified via OTP! Set your password to complete signup.",
+    }
+
+
 @app.post("/api/auth/register", status_code=201)
 def register_user(payload: AuthRegisterPayload):
     email_norm = payload.email.strip().lower()
@@ -522,6 +740,18 @@ def register_user(payload: AuthRegisterPayload):
     now_iso = _iso(_utc_now())
 
     with get_connection() as conn:
+        if payload.otp_verification_token:
+            otp_row = conn.execute("SELECT * FROM email_otps WHERE email = ?", (email_norm,)).fetchone()
+            if (
+                not otp_row
+                or int(otp_row["verified"]) != 1
+                or not hmac.compare_digest(otp_row["verification_token"] or "", payload.otp_verification_token)
+            ):
+                raise HTTPException(status_code=400, detail="Invalid or unverified email OTP session.")
+            exp = _parse_iso(otp_row["expires_at"])
+            if exp is not None and exp < _utc_now():
+                raise HTTPException(status_code=400, detail="Email verification session expired. Re-verify OTP.")
+
         existing = conn.execute("SELECT id FROM users WHERE email = ?", (email_norm,)).fetchone()
         if existing:
             raise HTTPException(status_code=409, detail="An account with this email already exists.")
@@ -530,27 +760,30 @@ def register_user(payload: AuthRegisterPayload):
             while conn.execute("SELECT id FROM users WHERE anonymous_alias = ?", (alias,)).fetchone():
                 alias = generate_citizen_alias()
 
+        auth_tier = int(payload.authority_tier or 1) if payload.role == "AUTHORITY" else 0
         cur = conn.execute(
             """
             INSERT INTO users (
-                full_name, email, password_hash, role, anonymous_alias,
+                full_name, email, password_hash, role, authority_tier, anonymous_alias,
                 department, gba_corporation, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.full_name.strip(),
                 email_norm,
                 hash_password(payload.password),
                 payload.role,
+                auth_tier,
                 alias,
                 dept,
                 payload.gba_corporation.strip() or "Bengaluru West City Corporation",
                 now_iso,
             ),
         )
+        conn.execute("DELETE FROM email_otps WHERE email = ?", (email_norm,))
         user_row = dict(
             conn.execute(
-                "SELECT id, role, anonymous_alias, department, gba_corporation FROM users WHERE id = ?",
+                "SELECT id, role, authority_tier, anonymous_alias, department, gba_corporation FROM users WHERE id = ?",
                 (cur.lastrowid,),
             ).fetchone()
         )
@@ -561,6 +794,7 @@ def register_user(payload: AuthRegisterPayload):
         "token_type": "bearer",
         "user_id": user_row["id"],
         "role": user_row["role"],
+        "authority_tier": int(user_row.get("authority_tier") or 0),
         "anonymous_alias": user_row["anonymous_alias"],
         "department": user_row["department"],
         "gba_corporation": user_row["gba_corporation"],
@@ -579,6 +813,7 @@ def login_user(payload: AuthLoginPayload):
     user_public = {
         "id": row["id"],
         "role": row["role"],
+        "authority_tier": int(row["authority_tier"] or 0) if "authority_tier" in row.keys() else (4 if row["role"] == "AUTHORITY" else 0),
         "anonymous_alias": row["anonymous_alias"],
         "department": row["department"],
         "gba_corporation": row["gba_corporation"],
@@ -589,6 +824,7 @@ def login_user(payload: AuthLoginPayload):
         "token_type": "bearer",
         "user_id": user_public["id"],
         "role": user_public["role"],
+        "authority_tier": user_public["authority_tier"],
         "anonymous_alias": user_public["anonymous_alias"],
         "department": user_public["department"],
         "gba_corporation": user_public["gba_corporation"],
@@ -600,6 +836,7 @@ def get_me(current_user: dict[str, Any] = Depends(get_current_user)):
     return {
         "user_id": current_user["id"],
         "role": current_user["role"],
+        "authority_tier": int(current_user.get("authority_tier") or 0),
         "anonymous_alias": current_user["anonymous_alias"],
         "department": current_user["department"],
         "gba_corporation": current_user["gba_corporation"],
@@ -688,9 +925,108 @@ def _filter_tickets_for_user(
         for r in rows:
             tickets.append(_enrich_ticket(r, strip_owner_id=True))
 
-    status_rank = {"ESCALATED": 0, "OPEN": 1, "UNDER_CONSTRUCTION": 2, "PROVISIONAL_FIX": 3, "SOLVED": 4}
-    tickets.sort(key=lambda t: (status_rank.get(t["status"], 9), -float(t["severity_score"]), t["sla_deadline"]))
+    status_rank = {"ESCALATED": 0, "REOPENED_VETO": 0, "OPEN": 1, "UNDER_CONSTRUCTION": 2, "PROVISIONAL_FIX": 3, "SOLVED": 4}
+    tickets.sort(
+        key=lambda t: (
+            0 if t.get("high_priority_red") and t["status"] not in {"PROVISIONAL_FIX", "SOLVED"} else 1,
+            status_rank.get(t["status"], 9),
+            -int(t.get("escalation_level") or 1),
+            -int(t.get("vote_count") or 1),
+            -float(t["severity_score"]),
+            t["sla_deadline"],
+        )
+    )
     return tickets
+
+
+def evaluate_ticket_escalations(conn) -> None:
+    """
+    Automatic 4-Tier Authority Escalation Evaluator:
+      Level 1: Default Field Engineer / Lineman (elapsed < 75%)
+      Level 2: Sub-Division AEE (elapsed >= 75% OR status == 'REOPENED_VETO')
+      Level 3: Zonal Joint Commissioner (elapsed >= 100%, OR chronic_rework, OR vote_count > 5 -> payment_frozen = 1)
+      Level 4: GBA Chief Commissioner (elapsed >= 200% SLA double-breach)
+    Every monotonic level promotion appends an immutable entry to SHA-256 audit_logs.
+    """
+    now = _utc_now()
+    rows = conn.execute(
+        "SELECT * FROM civic_tickets WHERE status IN ('OPEN', 'UNDER_CONSTRUCTION', 'ESCALATED', 'REOPENED_VETO')"
+    ).fetchall()
+    for row in rows:
+        created_dt = _parse_iso(row["created_at"])
+        sla_dt = _parse_iso(row["sla_deadline"])
+        if created_dt and sla_dt and sla_dt > created_dt:
+            elapsed_ratio = (now - created_dt).total_seconds() / (sla_dt - created_dt).total_seconds()
+        elif sla_dt and now >= sla_dt:
+            elapsed_ratio = 1.0
+        else:
+            elapsed_ratio = 0.0
+
+        cur_level = int(row["escalation_level"] or 1)
+        cur_reason = str(row["escalation_reason"] or "")
+        votes = int(row["vote_count"] or 1)
+        is_chronic = int(row["chronic_rework_flag"] or 0) == 1
+        st = str(row["status"] or "OPEN")
+
+        target_level = 1
+        target_reason = cur_reason
+
+        if elapsed_ratio >= 2.0:
+            target_level = 4
+            target_reason = "200%+ SLA Double-Breach -> Escalated to Tier 4 GBA Chief Commissioner"
+        elif elapsed_ratio >= 1.0 or st == "ESCALATED" or is_chronic or votes > 5:
+            target_level = 3
+            if votes > 5:
+                target_reason = "🔴 Vote Count >5 Red Flag -> Zonal Joint Commissioner (Payout Frozen)"
+            elif is_chronic:
+                target_reason = "Chronic Rework Defect -> Zonal Joint Commissioner (Payout Frozen)"
+            else:
+                target_reason = "100% SLA Breached -> Zonal Joint Commissioner (Payout Frozen)"
+        elif elapsed_ratio >= 0.75 or st == "REOPENED_VETO":
+            target_level = 2
+            target_reason = "≥75% SLA Warning / Citizen Veto -> Sub-Division AEE"
+
+        new_level = max(cur_level, target_level)
+        new_reason = target_reason if target_level >= cur_level and target_reason else cur_reason
+        new_status = "ESCALATED" if (st in {"OPEN", "UNDER_CONSTRUCTION"} and elapsed_ratio >= 1.0) else st
+        new_frozen = 1 if (int(row["payment_frozen"] or 0) == 1 or new_level >= 3) else 0
+
+        if new_level > cur_level or new_status != st or new_frozen != int(row["payment_frozen"] or 0):
+            ipgrs = row["ipgrs_draft"] or ""
+            rti = row["rti_notice"] or ""
+            if new_status == "ESCALATED" and (not ipgrs or not rti):
+                notices = draft_statutory_notices(dict(row))
+                ipgrs = notices["ipgrs_draft"]
+                rti = notices["rti_notice"]
+
+            conn.execute(
+                """
+                UPDATE civic_tickets
+                SET escalation_level = ?,
+                    escalation_reason = ?,
+                    status = ?,
+                    payment_frozen = ?,
+                    ipgrs_draft = ?,
+                    rti_notice = ?
+                WHERE id = ?
+                """,
+                (new_level, new_reason, new_status, new_frozen, ipgrs, rti, row["id"]),
+            )
+            if new_level > cur_level:
+                append_audit_log(
+                    conn,
+                    row["id"],
+                    row["ticket_code"],
+                    f"AUTO_ESCALATED_TIER_{new_level}",
+                    "SYSTEM_SLA_ENGINE",
+                    {
+                        "from_tier": cur_level,
+                        "to_tier": new_level,
+                        "reason": new_reason,
+                        "payment_frozen": bool(new_frozen),
+                        "vote_count": votes,
+                    },
+                )
 
 
 @app.get("/api/tickets")
@@ -700,11 +1036,13 @@ def list_tickets(
     current_user: dict[str, Any] = Depends(get_current_user),
 ):
     with get_connection() as conn:
+        evaluate_ticket_escalations(conn)
         rows = conn.execute("SELECT * FROM civic_tickets ORDER BY id DESC").fetchall()
 
     tickets = _filter_tickets_for_user(rows, current_user, lat, lng)
     return {
         "role": current_user["role"],
+        "authority_tier": int(current_user.get("authority_tier") or 0),
         "scope": "PERSONAL_1KM" if current_user["role"] == "CITIZEN" else "CITY_WIDE_ALL_WARDS",
         "tickets": tickets,
     }
@@ -718,16 +1056,19 @@ def list_anonymized_safety_hazards(
     current_user: dict[str, Any] = Depends(get_current_user),
 ):
     """
-    Anonymized public safety radar feed within radius (default 2 km) for GPS proximity
-    and hazard-bypass detour computation. Contains ZERO reporter identity, descriptions, or media.
+    Anonymized public safety radar feed within radius (default 2 km) for GPS proximity,
+    hazard-bypass detour computation, and 1 km citizen upvote endorsement.
+    Contains ZERO reporter PII, descriptions, or media.
     """
     now = _utc_now()
+    my_alias = current_user.get("anonymous_alias") or ""
     with get_connection() as conn:
         rows = conn.execute(
             """
-            SELECT id, category, severity_score, status, sla_deadline, latitude, longitude, ward_name
+            SELECT id, ticket_code, category, severity_score, status, sla_deadline,
+                   latitude, longitude, ward_name, area_name, vote_count, voter_ids_json
             FROM civic_tickets
-            WHERE status IN ('OPEN', 'UNDER_CONSTRUCTION', 'ESCALATED')
+            WHERE status IN ('OPEN', 'UNDER_CONSTRUCTION', 'ESCALATED', 'REOPENED_VETO')
             ORDER BY id DESC
             """
         ).fetchall()
@@ -743,6 +1084,12 @@ def list_anonymized_safety_hazards(
         sla_dt = _parse_iso(row["sla_deadline"])
         if effective_status in {"OPEN", "UNDER_CONSTRUCTION"} and sla_dt is not None and sla_dt <= now:
             effective_status = "ESCALATED"
+        try:
+            voters = json.loads(row["voter_ids_json"] or "[]")
+            has_voted = any(v.get("citizen_id") == my_alias for v in voters if isinstance(v, dict))
+        except Exception:
+            has_voted = False
+        votes = int(row["vote_count"] or 1)
         hazards.append(
             {
                 "id": int(row["id"]),
@@ -752,6 +1099,10 @@ def list_anonymized_safety_hazards(
                 "lat": round(h_lat, 6),
                 "lng": round(h_lng, 6),
                 "ward_name": row["ward_name"] or "Bengaluru Ward",
+                "area_name": row["area_name"] or "RR Nagar",
+                "vote_count": votes,
+                "high_priority_red": bool(votes > 5),
+                "has_voted": has_voted,
                 "distance_meters": round(dist, 1),
             }
         )
@@ -801,6 +1152,7 @@ async def get_bootstrap(
     current_user: dict[str, Any] = Depends(get_current_user),
 ):
     with get_connection() as conn:
+        evaluate_ticket_escalations(conn)
         ticket_rows = conn.execute("SELECT * FROM civic_tickets ORDER BY id DESC").fetchall()
         dlp_rows = conn.execute("SELECT * FROM dlp_contracts").fetchall()
         audit_rows = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id ASC").fetchall()]
@@ -839,6 +1191,7 @@ async def get_ticket_detail(
     current_user: dict[str, Any] = Depends(get_current_user),
 ):
     with get_connection() as conn:
+        evaluate_ticket_escalations(conn)
         row = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Ticket not found.")
@@ -914,12 +1267,26 @@ async def create_ticket(
             if drift_m > EXIF_MAX_DISTANCE_METERS:
                 raise HTTPException(status_code=400, detail=f"EXIF GPS mismatch ({drift_m:.1f}m > 30m limit).")
 
-            # Run fast local YuNet (<30ms) + nighttime contrast normalization BEFORE saving
+            relevance = verify_hazard_relevance_and_boxes(
+                raw_bytes,
+                submitted_category=category,
+                canonical_category=canonical_cat,
+                description=description,
+            )
+            if not relevance.get("relevant", True):
+                raise HTTPException(
+                    status_code=400,
+                    detail=relevance.get("reason")
+                    or "Selected civic issue not detected. Point your camera directly at the road hazard.",
+                )
+
+            # Zero-PII Gaussian blur (humans, bikes, vehicles, plates) + sharp hazard + #EF4444 boxes
             redacted_jpeg, redaction_stats = redact_image_pii_and_strip_metadata(
                 raw_bytes,
                 verified_lat=latitude,
                 verified_lng=longitude,
                 gemini_boxes=None,
+                hazard_boxes=relevance.get("hazard_boxes"),
             )
             img_name = f"citizen_{file_token}.jpg"
             (uploads_dir / img_name).write_bytes(redacted_jpeg)
@@ -947,11 +1314,27 @@ async def create_ticket(
                 )
         else:
             exif_lat, exif_lng = round(latitude, 6), round(longitude, 6)
+            keyframe_jpg = extract_video_keyframe_jpeg(raw_bytes)
+            relevance = verify_hazard_relevance_and_boxes(
+                keyframe_jpg,
+                submitted_category=category,
+                canonical_category=canonical_cat,
+                description=description,
+                video_bytes=raw_bytes,
+            )
+            if not relevance.get("relevant", True):
+                raise HTTPException(
+                    status_code=400,
+                    detail=relevance.get("reason")
+                    or "Selected civic issue not detected. Point your camera directly at the road hazard.",
+                )
+
             redacted_jpeg, redacted_video_bytes, redaction_stats = redact_video_in_temp_and_extract_frame(
                 raw_bytes,
                 verified_lat=latitude,
                 verified_lng=longitude,
                 gemini_box_detector=None,
+                hazard_boxes=relevance.get("hazard_boxes"),
             )
             preview_name = f"citizen_{file_token}_frame.jpg"
             (uploads_dir / preview_name).write_bytes(redacted_jpeg)
@@ -1014,9 +1397,9 @@ async def create_ticket(
     with get_connection() as conn:
         _consume_capture_nonce(conn, capture_nonce, expected_role="CITIZEN")
 
-        # 30m Category-Aware Semantic + Spatial Deduplication
+        # 30m Category-Aware Semantic + Spatial Merge & Citizen ID Voting Poll
         active_rows = conn.execute(
-            "SELECT * FROM civic_tickets WHERE status IN ('OPEN', 'UNDER_CONSTRUCTION', 'ESCALATED')"
+            "SELECT * FROM civic_tickets WHERE status IN ('OPEN', 'UNDER_CONSTRUCTION', 'ESCALATED', 'REOPENED_VETO')"
         ).fetchall()
         for existing in active_rows:
             if existing["category"] == verified_cat:
@@ -1025,11 +1408,98 @@ async def create_ticket(
                     new_count = int(existing["report_count"]) + 1
                     boosted_sev = min(
                         10.0,
-                        round(max(float(existing["severity_score"]), ai_triage["severity_score"]) + 0.4, 1),
+                        round(max(float(existing["severity_score"]), ai_triage["severity_score"]) + 0.5, 1),
                     )
+                    cur_urg = str(existing["urgency"] or "High")
+                    new_urg = "Critical" if (new_count >= 2 or cur_urg in {"High", "Critical"}) else "High"
+
+                    try:
+                        ev_list = json.loads(existing["evidence_photos"] or "[]")
+                        if not isinstance(ev_list, list):
+                            ev_list = []
+                    except Exception:
+                        ev_list = []
+                    base_ev = existing["before_image_url"] or existing["before_photo_url"] or ""
+                    if base_ev and base_ev not in ev_list:
+                        ev_list.append(base_ev)
+                    if before_image_url and before_image_url not in ev_list:
+                        ev_list.append(before_image_url)
+
+                    try:
+                        corr_list = json.loads(existing["corroborating_media_json"] or "[]")
+                        if not isinstance(corr_list, list):
+                            corr_list = []
+                    except Exception:
+                        corr_list = []
+                    if base_ev and base_ev not in corr_list:
+                        corr_list.append(base_ev)
+                    new_media_entry = media_url or before_image_url
+                    if new_media_entry and new_media_entry not in corr_list:
+                        corr_list.append(new_media_entry)
+
+                    try:
+                        voters = json.loads(existing["voter_ids_json"] or "[]")
+                        if not isinstance(voters, list):
+                            voters = []
+                    except Exception:
+                        voters = []
+                    if not voters and existing["reporter_alias"]:
+                        voters = [{"citizen_id": existing["reporter_alias"], "voted_at": existing["created_at"]}]
+                    already_voted = any(
+                        isinstance(v, dict) and v.get("citizen_id") == reporter_alias for v in voters
+                    )
+                    if not already_voted:
+                        voters.append({"citizen_id": reporter_alias, "voted_at": _iso(now)})
+
+                    old_votes = int(existing["vote_count"] or max(1, len(voters) - (0 if already_voted else 1)))
+                    new_votes = max(old_votes if already_voted else old_votes + 1, len(voters))
+
+                    new_sla = existing["sla_deadline"]
+                    cur_level = int(existing["escalation_level"] or 1)
+                    cur_reason = str(existing["escalation_reason"] or "")
+                    new_frozen = int(existing["payment_frozen"] or 0)
+
+                    if new_votes > 5:
+                        new_urg = "Critical"
+                        if old_votes <= 5 and existing["status"] == "OPEN":
+                            sla_dt = _parse_iso(existing["sla_deadline"])
+                            if sla_dt and sla_dt > now:
+                                new_sla = _iso(now + (sla_dt - now) * 0.70)
+                        if cur_level < 3:
+                            cur_level = 3
+                            cur_reason = "🔴 Vote Count >5 Red Flag -> Zonal Joint Commissioner (Payout Frozen)"
+                        new_frozen = 1
+
                     conn.execute(
-                        "UPDATE civic_tickets SET report_count = ?, severity_score = ? WHERE id = ?",
-                        (new_count, boosted_sev, existing["id"]),
+                        """
+                        UPDATE civic_tickets
+                        SET report_count = ?,
+                            severity_score = ?,
+                            urgency = ?,
+                            sla_deadline = ?,
+                            evidence_photos = ?,
+                            corroborating_media_json = ?,
+                            voter_ids_json = ?,
+                            vote_count = ?,
+                            escalation_level = ?,
+                            escalation_reason = ?,
+                            payment_frozen = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_count,
+                            boosted_sev,
+                            new_urg,
+                            new_sla,
+                            json.dumps(ev_list, ensure_ascii=False),
+                            json.dumps(corr_list, ensure_ascii=False),
+                            json.dumps(voters, ensure_ascii=False),
+                            new_votes,
+                            cur_level,
+                            cur_reason,
+                            new_frozen,
+                            existing["id"],
+                        ),
                     )
                     audit_entry = append_audit_log(
                         conn,
@@ -1040,7 +1510,11 @@ async def create_ticket(
                         {
                             "distance_m": round(dist, 1),
                             "new_report_count": new_count,
-                            "fixed_sla_preserved": existing["sla_deadline"],
+                            "vote_count": new_votes,
+                            "high_priority_red": new_votes > 5,
+                            "escalated_urgency": new_urg,
+                            "appended_evidence_url": before_image_url,
+                            "sla_deadline": new_sla,
                             "faces_blurred_count": faces_cnt,
                             "plates_blurred_count": plates_cnt,
                         },
@@ -1050,6 +1524,7 @@ async def create_ticket(
                         strip_owner_id=True,
                     )
                     return {
+                        "merged": True,
                         "deduplicated": True,
                         "ticket": merged_ticket,
                         "before_image_url": before_image_url,
@@ -1058,7 +1533,7 @@ async def create_ticket(
                         "privacy_verified": True,
                         "audit_log": audit_entry,
                         "redaction": redaction_stats,
-                        "message": f"Merged into active {merged_ticket['ticket_code']} ({round(dist, 1)}m away). Fixed SLA preserved!",
+                        "message": "Merged with existing nearby hazard & recorded your Citizen ID vote!",
                     }
 
         cutoff = now - timedelta(days=CHRONIC_REWORK_DAYS)
@@ -1112,12 +1587,21 @@ async def create_ticket(
         corridor = analyze_corridor_1km(temp_ticket, nearby_all_1km, landmark_ctx, weather)
         notices = draft_statutory_notices(temp_ticket)
 
+        area_name = resolve_area_name(latitude, longitude, jurisdiction.get("ward_name"))
+        initial_voters = [{"citizen_id": reporter_alias, "voted_at": _iso(now)}]
+        initial_media = [before_image_url] if before_image_url else []
+        init_esc_level = 3 if chronic_flag else 1
+        init_esc_reason = "Chronic Rework Defect -> Zonal Joint Commissioner" if chronic_flag else ""
+        init_frozen = 1 if chronic_flag else 0
+
         cur = conn.execute(
             """
             INSERT INTO civic_tickets (
                 ticket_code, reporter_user_id, reporter_alias, category, sub_category, description,
                 media_type, media_url, before_photo_url, before_image_url, after_media_url, resolution_note,
-                faces_blurred_count, plates_blurred_count, privacy_verified,
+                faces_blurred_count, plates_blurred_count, privacy_verified, evidence_photos,
+                area_name, vote_count, voter_ids_json, corroborating_media_json,
+                escalation_level, escalation_reason, payment_frozen,
                 latitude, longitude, gba_corporation, ward_number, ward_name,
                 department, agency_short_name, helpline, whatsapp, portal,
                 severity_score, urgency, status, report_count, sla_deadline,
@@ -1128,7 +1612,7 @@ async def create_ticket(
                 after_exif_verified, landmark_verified,
                 ipgrs_draft, rti_notice, dlp_notice,
                 created_at, started_work_at, provisional_at, resolved_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 1, ?, ?, 0, 0, '', '', ?, ?, NULL, NULL, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 1, ?, ?, 0, 0, '', '', ?, ?, NULL, NULL, NULL)
             """,
             (
                 ticket_code,
@@ -1143,6 +1627,13 @@ async def create_ticket(
                 before_image_url,
                 faces_cnt,
                 plates_cnt,
+                json.dumps(initial_media, ensure_ascii=False),
+                area_name,
+                json.dumps(initial_voters, ensure_ascii=False),
+                json.dumps(initial_media, ensure_ascii=False),
+                init_esc_level,
+                init_esc_reason,
+                init_frozen,
                 round(latitude, 6),
                 round(longitude, 6),
                 jurisdiction.get("gba_corporation") or "Greater Bengaluru Authority",
@@ -1213,13 +1704,255 @@ async def create_ticket(
     }
 
 
-@app.post("/api/tickets/{ticket_id}/confirm-ppe")
-def confirm_ppe_safety(
+@app.post("/api/tickets/{ticket_id}/vote")
+def vote_on_nearby_hazard(
+    ticket_id: int,
+    current_user: dict[str, Any] = Depends(require_citizen),
+):
+    """Allow citizens within 1 km to endorse/upvote an active nearby hazard with their Citizen ID."""
+    now = _utc_now()
+    citizen_id = current_user["anonymous_alias"]
+    with get_connection() as conn:
+        existing = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        if existing["status"] in {"SOLVED", "RESOLVED"}:
+            raise HTTPException(status_code=400, detail="Cannot upvote an already solved hazard.")
+
+        try:
+            voters = json.loads(existing["voter_ids_json"] or "[]")
+            if not isinstance(voters, list):
+                voters = []
+        except Exception:
+            voters = []
+        if not voters and existing["reporter_alias"]:
+            voters = [{"citizen_id": existing["reporter_alias"], "voted_at": existing["created_at"]}]
+
+        if any(isinstance(v, dict) and v.get("citizen_id") == citizen_id for v in voters):
+            raise HTTPException(status_code=400, detail="Your Citizen ID has already voted on this hazard.")
+
+        voters.append({"citizen_id": citizen_id, "voted_at": _iso(now)})
+        old_votes = int(existing["vote_count"] or len(voters) - 1)
+        new_votes = max(old_votes + 1, len(voters))
+
+        new_urg = str(existing["urgency"] or "High")
+        new_sla = existing["sla_deadline"]
+        cur_level = int(existing["escalation_level"] or 1)
+        cur_reason = str(existing["escalation_reason"] or "")
+        new_frozen = int(existing["payment_frozen"] or 0)
+
+        if new_votes > 5:
+            new_urg = "Critical"
+            if old_votes <= 5 and existing["status"] == "OPEN":
+                sla_dt = _parse_iso(existing["sla_deadline"])
+                if sla_dt and sla_dt > now:
+                    new_sla = _iso(now + (sla_dt - now) * 0.70)
+            if cur_level < 3:
+                cur_level = 3
+                cur_reason = "🔴 Vote Count >5 Red Flag -> Zonal Joint Commissioner (Payout Frozen)"
+            new_frozen = 1
+
+        conn.execute(
+            """
+            UPDATE civic_tickets
+            SET voter_ids_json = ?,
+                vote_count = ?,
+                urgency = ?,
+                sla_deadline = ?,
+                escalation_level = ?,
+                escalation_reason = ?,
+                payment_frozen = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(voters, ensure_ascii=False),
+                new_votes,
+                new_urg,
+                new_sla,
+                cur_level,
+                cur_reason,
+                new_frozen,
+                ticket_id,
+            ),
+        )
+        audit_entry = append_audit_log(
+            conn,
+            ticket_id,
+            existing["ticket_code"],
+            "CITIZEN_HAZARD_VOTE",
+            citizen_id,
+            {
+                "vote_count": new_votes,
+                "high_priority_red": new_votes > 5,
+                "escalation_level": cur_level,
+                "payment_frozen": bool(new_frozen),
+            },
+        )
+        updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
+
+    return {
+        "voted": True,
+        "ticket": updated,
+        "audit_log": audit_entry,
+        "message": f"Vote recorded as {citizen_id} ({updated['vote_count']} total citizen votes).",
+    }
+
+
+@app.post("/api/tickets/{ticket_id}/simulate-escalation")
+def simulate_tier_escalation(
     ticket_id: int,
     current_user: dict[str, Any] = Depends(require_authority),
 ):
+    """Stage-demo control: immediately promote a ticket along Tiers 1 -> 2 -> 3 -> 4 with SHA-256 logging."""
+    tier_labels = {
+        2: "Stage SLA ≥75% Fast-Forward -> Tier 2 Sub-Division AEE",
+        3: "Stage SLA 100% Fast-Forward -> Tier 3 Zonal Joint Commissioner (Payout Frozen)",
+        4: "Stage SLA 200% Double-Breach -> Tier 4 GBA Chief Commissioner",
+    }
+    with get_connection() as conn:
+        existing = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        cur_level = int(existing["escalation_level"] or 1)
+        next_level = min(4, cur_level + 1)
+        if next_level == cur_level:
+            updated = _enrich_ticket(existing)
+            return {
+                "ticket": updated,
+                "message": f"{updated['ticket_code']} is already at Tier 4 (GBA Chief Commissioner).",
+            }
+
+        reason = tier_labels.get(next_level, f"Stage Fast-Forward -> Tier {next_level}")
+        new_status = "ESCALATED" if next_level >= 3 and existing["status"] in {"OPEN", "UNDER_CONSTRUCTION"} else existing["status"]
+        new_frozen = 1 if (int(existing["payment_frozen"] or 0) == 1 or next_level >= 3) else 0
+        ipgrs = existing["ipgrs_draft"] or ""
+        rti = existing["rti_notice"] or ""
+        if new_status == "ESCALATED" and (not ipgrs or not rti):
+            notices = draft_statutory_notices(dict(existing))
+            ipgrs = notices["ipgrs_draft"]
+            rti = notices["rti_notice"]
+
+        conn.execute(
+            """
+            UPDATE civic_tickets
+            SET escalation_level = ?,
+                escalation_reason = ?,
+                status = ?,
+                payment_frozen = ?,
+                ipgrs_draft = ?,
+                rti_notice = ?
+            WHERE id = ?
+            """,
+            (next_level, reason, new_status, new_frozen, ipgrs, rti, ticket_id),
+        )
+        audit_entry = append_audit_log(
+            conn,
+            ticket_id,
+            existing["ticket_code"],
+            f"STAGE_ESCALATED_TIER_{next_level}",
+            current_user["anonymous_alias"],
+            {
+                "from_tier": cur_level,
+                "to_tier": next_level,
+                "reason": reason,
+                "payment_frozen": bool(new_frozen),
+            },
+        )
+        updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
+
+    return {
+        "ticket": updated,
+        "audit_log": audit_entry,
+        "message": f"{updated['ticket_code']} escalated to Tier {next_level}!" + (" Contractor payout frozen." if new_frozen else ""),
+    }
+
+
+@app.post("/api/tickets/{ticket_id}/aee-warning")
+def issue_aee_warning(
+    ticket_id: int,
+    current_user: dict[str, Any] = Depends(require_authority_tier(2)),
+):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        new_lvl = max(int(row["escalation_level"] or 1), 2)
+        conn.execute(
+            "UPDATE civic_tickets SET aee_warning_issued = 1, escalation_level = ? WHERE id = ?",
+            (new_lvl, ticket_id),
+        )
+        audit_entry = append_audit_log(
+            conn,
+            ticket_id,
+            row["ticket_code"],
+            "TIER2_AEE_BACKUP_DISPATCH_WARNING",
+            current_user["anonymous_alias"],
+            {"authority_tier": current_user.get("authority_tier")},
+        )
+        updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
+    return {"ticket": updated, "audit_log": audit_entry, "message": f"Backup crew dispatched & AEE Warning issued on {updated['ticket_code']}."}
+
+
+@app.post("/api/tickets/{ticket_id}/zonal-show-cause")
+def issue_zonal_show_cause(
+    ticket_id: int,
+    current_user: dict[str, Any] = Depends(require_authority_tier(3)),
+):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        new_lvl = max(int(row["escalation_level"] or 1), 3)
+        conn.execute(
+            "UPDATE civic_tickets SET zonal_show_cause_issued = 1, payment_frozen = 1, escalation_level = ? WHERE id = ?",
+            (new_lvl, ticket_id),
+        )
+        audit_entry = append_audit_log(
+            conn,
+            ticket_id,
+            row["ticket_code"],
+            "TIER3_ZONAL_SHOW_CAUSE_PAYOUT_FROZEN",
+            current_user["anonymous_alias"],
+            {"authority_tier": current_user.get("authority_tier"), "payment_frozen": True},
+        )
+        updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
+    return {"ticket": updated, "audit_log": audit_entry, "message": f"Zonal Show-Cause Order issued & Contractor Payout Frozen on {updated['ticket_code']}."}
+
+
+@app.post("/api/tickets/{ticket_id}/blacklist-contractor")
+def blacklist_contractor_action(
+    ticket_id: int,
+    current_user: dict[str, Any] = Depends(require_authority_tier(4)),
+):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        new_lvl = max(int(row["escalation_level"] or 1), 4)
+        conn.execute(
+            "UPDATE civic_tickets SET contractor_blacklist_flagged = 1, payment_frozen = 1, escalation_level = ? WHERE id = ?",
+            (new_lvl, ticket_id),
+        )
+        audit_entry = append_audit_log(
+            conn,
+            ticket_id,
+            row["ticket_code"],
+            "TIER4_CHIEF_COMMISSIONER_BLACKLIST_FLAG",
+            current_user["anonymous_alias"],
+            {"authority_tier": current_user.get("authority_tier"), "contractor": row["dlp_contractor_name"] or "Assigned Vendor"},
+        )
+        updated = _enrich_ticket(conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone())
+    return {"ticket": updated, "audit_log": audit_entry, "message": f"Contractor flagged for GBA City-Wide Blacklist on {updated['ticket_code']}."}
+
+
+@app.post("/api/tickets/{ticket_id}/confirm-ppe")
+def confirm_ppe_safety(
+    ticket_id: int,
+    current_user: dict[str, Any] = Depends(require_authority_tier(1)),
+):
     now = _iso(_utc_now())
     with get_connection() as conn:
+        evaluate_ticket_escalations(conn)
         row = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Ticket not found.")
@@ -1242,10 +1975,11 @@ def confirm_ppe_safety(
 @app.post("/api/tickets/{ticket_id}/start-work")
 def mark_under_construction(
     ticket_id: int,
-    current_user: dict[str, Any] = Depends(require_authority),
+    current_user: dict[str, Any] = Depends(require_authority_tier(1)),
 ):
     now = _iso(_utc_now())
     with get_connection() as conn:
+        evaluate_ticket_escalations(conn)
         row = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Ticket not found.")
@@ -1438,18 +2172,21 @@ def reopen_provisional_ticket(
 
         reason = payload.reason.strip() if payload and payload.reason else "Citizen veto during 72h probation"
         notices = draft_statutory_notices(dict(existing))
+        new_lvl = max(int(existing["escalation_level"] or 1) if "escalation_level" in existing.keys() else 1, 2)
         conn.execute(
             """
             UPDATE civic_tickets
             SET status = 'ESCALATED',
                 chronic_rework_flag = 1,
+                escalation_level = ?,
+                escalation_reason = 'Citizen 72h Probation Veto -> Escalated to Sub-Division AEE',
                 sla_deadline = ?,
                 ipgrs_draft = ?,
                 rti_notice = ?,
                 provisional_at = NULL
             WHERE id = ?
             """,
-            (new_sla, notices["ipgrs_draft"], notices["rti_notice"], ticket_id),
+            (new_lvl, new_sla, notices["ipgrs_draft"], notices["rti_notice"], ticket_id),
         )
         audit_entry = append_audit_log(
             conn,
@@ -1562,11 +2299,24 @@ async def replace_ticket_media(
                 drift_m = haversine_meters(exif_lat, exif_lng, latitude, longitude)
                 if drift_m > EXIF_MAX_DISTANCE_METERS:
                     raise HTTPException(status_code=400, detail=f"EXIF GPS mismatch ({drift_m:.1f}m > 30m limit).")
+                relevance = verify_hazard_relevance_and_boxes(
+                    raw_bytes,
+                    submitted_category=existing["sub_category"] or existing["category"],
+                    canonical_category=existing["category"],
+                    description=existing["description"],
+                )
+                if not relevance.get("relevant", True):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=relevance.get("reason")
+                        or "Selected civic issue not detected. Point your camera directly at the road hazard.",
+                    )
                 redacted_jpeg, redaction_stats = redact_image_pii_and_strip_metadata(
                     raw_bytes,
                     verified_lat=latitude,
                     verified_lng=longitude,
                     gemini_boxes=None,
+                    hazard_boxes=relevance.get("hazard_boxes"),
                 )
                 img_name = f"citizen_{file_token}.jpg"
                 (uploads_dir / img_name).write_bytes(redacted_jpeg)
@@ -1575,11 +2325,26 @@ async def replace_ticket_media(
                 new_media_url = new_before_url
             else:
                 exif_lat, exif_lng = round(latitude, 6), round(longitude, 6)
+                keyframe_jpg = extract_video_keyframe_jpeg(raw_bytes)
+                relevance = verify_hazard_relevance_and_boxes(
+                    keyframe_jpg,
+                    submitted_category=existing["sub_category"] or existing["category"],
+                    canonical_category=existing["category"],
+                    description=existing["description"],
+                    video_bytes=raw_bytes,
+                )
+                if not relevance.get("relevant", True):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=relevance.get("reason")
+                        or "Selected civic issue not detected. Point your camera directly at the road hazard.",
+                    )
                 redacted_jpeg, redacted_video_bytes, redaction_stats = redact_video_in_temp_and_extract_frame(
                     raw_bytes,
                     verified_lat=latitude,
                     verified_lng=longitude,
                     gemini_box_detector=None,
+                    hazard_boxes=relevance.get("hazard_boxes"),
                 )
                 preview_name = f"citizen_{file_token}_frame.jpg"
                 (uploads_dir / preview_name).write_bytes(redacted_jpeg)
@@ -1613,6 +2378,7 @@ async def replace_ticket_media(
                 media_url = ?,
                 before_photo_url = ?,
                 before_image_url = ?,
+                evidence_photos = ?,
                 faces_blurred_count = ?,
                 plates_blurred_count = ?,
                 privacy_verified = 1,
@@ -1629,6 +2395,7 @@ async def replace_ticket_media(
                 new_media_url,
                 new_before_url,
                 new_before_url,
+                json.dumps([new_before_url] if new_before_url else [], ensure_ascii=False),
                 faces_cnt,
                 plates_cnt,
                 capture_mode,
@@ -1669,21 +2436,21 @@ async def replace_ticket_media(
 
 
 @app.delete("/api/tickets/{ticket_id}")
-def delete_accidental_ticket(
+def delete_completed_ticket(
     ticket_id: int,
     current_user: dict[str, Any] = Depends(require_citizen),
 ):
-    """Permanently delete a citizen's own single-report OPEN ticket & its media files."""
+    """Permanently delete a citizen's own completed ticket ONLY when status is SOLVED or RESOLVED."""
     with get_connection() as conn:
         existing = conn.execute("SELECT * FROM civic_tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Ticket not found.")
         if existing["reporter_user_id"] != current_user["id"]:
             raise HTTPException(status_code=403, detail="Only the reporting citizen can delete this ticket.")
-        if existing["status"] != "OPEN" or int(existing["report_count"] or 1) != 1:
+        if existing["status"] not in ("SOLVED", "RESOLVED"):
             raise HTTPException(
-                status_code=400,
-                detail="Only single-report OPEN tickets can be withdrawn/deleted.",
+                status_code=403,
+                detail="Cannot delete a pending or provisional ticket before final completion.",
             )
 
         deleted_files = _delete_ticket_media_files(existing)
@@ -1692,10 +2459,12 @@ def delete_accidental_ticket(
         rechain_audit_logs(conn)
 
     return {
+        "status": "deleted",
+        "ticket_id": ticket_id,
         "deleted_ticket_id": ticket_id,
         "ticket_code": existing["ticket_code"],
         "deleted_files": deleted_files,
-        "message": f"Ticket {existing['ticket_code']} permanently withdrawn and removed.",
+        "message": f"Completed ticket {existing['ticket_code']} removed from your history.",
     }
 
 

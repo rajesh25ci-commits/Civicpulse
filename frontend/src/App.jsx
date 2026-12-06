@@ -21,7 +21,7 @@ export default function App() {
     }, 3600);
   }, []);
 
-  // Verify persisted session token on startup
+  // Verify persisted session token on startup + enforce RBAC portal URL lock
   useEffect(() => {
     const token = getAuthToken();
     if (!token) return;
@@ -32,6 +32,13 @@ export default function App() {
         setUser(null);
       });
   }, []);
+
+  useEffect(() => {
+    if (user?.role === 'CITIZEN' && window.location.pathname.startsWith('/authority')) {
+      window.history.replaceState(null, '', '/');
+      addToast('Citizen accounts are restricted to the Citizen Portal.', 'warning');
+    }
+  }, [user?.role, addToast]);
 
   const openAuditDrawer = useCallback(async (ticket) => {
     setDrawerTicket(ticket);

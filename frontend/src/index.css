@@ -45,3 +45,31 @@ body {
 .sign-flash-escalated {
   animation: sirenFlash 0.9s ease-in-out infinite;
 }
+
+/* Full-Bleed Live Geo-Camera Stage */
+#camera-stage {
+  position: relative;
+  width: 100%;
+  min-height: 480px;
+  background: #000;
+  overflow: hidden;
+  border-radius: 12px;
+}
+
+#hud-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+#raw-camera {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  z-index: -1;
+}
